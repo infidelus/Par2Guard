@@ -21,14 +21,17 @@ Inspired by the original PyPAR2 project: https://pypar2.fingelrest.net/
 # -----------------------------------------------------------------------------
 
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import configparser
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, List, Tuple, Dict, Any
+from typing import Callable, Optional, List, NamedTuple, Tuple, Dict, Any
 
 import gi
 
@@ -44,19 +47,30 @@ from gi.repository import Gtk, Gdk, GLib
 # -----------------------------------------------------------------------------
 
 APP_TITLE = "Par2Guard"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0"
 PAR2_BIN = "par2"
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = APP_DIR / "config.ini"
+
+# Configuration now lives under the XDG config directory so that the
+# application folder can be read-only (packaged, installed to /opt, etc).
+# The old application-folder config is migrated once on first run.
+CONFIG_DIR = Path(GLib.get_user_config_dir()) / "par2guard"
+CONFIG_FILE = CONFIG_DIR / "config.ini"
+LEGACY_CONFIG_FILE = APP_DIR / "config.ini"
+
+ICON_FILE = APP_DIR / "par2guard.svg"
 
 DEFAULTS = {
     "default_path": str(Path.home()),
     "redundancy_percent": "10",
     "verbose_logging": "0",
+    # Workflow
+    "auto_repair_after_send": "0",
+    "remove_backups_after_repair": "0",
     # Advanced create defaults
     "create_mode": "redundancy",  # redundancy | recovery_blocks
-    "block_size_kb": "1024",  # shown as KB in UI
+    "block_size_bytes": "0",  # 0 means "Auto"
     "recovery_blocks": "100",
 }
 
@@ -65,20 +79,32 @@ DISC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# par2cmdline exit codes we care about.
+PAR2_SUCCESS = 0
+PAR2_REPAIR_POSSIBLE = 1
+PAR2_REPAIR_NOT_POSSIBLE = 2
+PAR2_REPAIR_FAILED = 5
+
 
 # -----------------------------------------------------------------------------
 # Utility helper functions
 # -----------------------------------------------------------------------------
 
 def which(cmd: str) -> Optional[str]:
-    from shutil import which as _which
-    return _which(cmd)
+    return shutil.which(cmd)
+
 
 def _coerce_int(s: str, default: int) -> int:
     try:
         return int(str(s).strip())
     except Exception:
         return default
+
+
+def _plural(count: int, word: str) -> str:
+    """Return e.g. '1 item' or '3 items'."""
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
 
 def derive_archive_base(folder: Path, user_base: str, multi: bool) -> str:
     """
@@ -100,32 +126,342 @@ def derive_archive_base(folder: Path, user_base: str, multi: bool) -> str:
     return name
 
 
+def par2_files_for_base(folder: str, base: str) -> List[str]:
+    """
+    Return the .par2 files in `folder` that belong to the PAR2 set `base`.
+
+    A set consists of exactly:
+        <base>.par2
+        <base>.volNNN+NN.par2
+
+    Matching is deliberately exact rather than a prefix test, so that a set
+    called "Abbey Road" never sweeps up files belonging to "Abbey Road
+    Sessions".
+    """
+    if not base or not os.path.isdir(folder):
+        return []
+
+    main = f"{base}.par2"
+    vol_prefix = f"{base}.vol"
+
+    matches: List[str] = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+
+    for name in names:
+        if not name.lower().endswith(".par2"):
+            continue
+        if name == main or name.startswith(vol_prefix):
+            matches.append(name)
+
+    return sorted(matches)
+
+
+# -----------------------------------------------------------------------------
+# Parsing par2's per-file status output
+# -----------------------------------------------------------------------------
+
+# par2cmdline reports the state of each protected file on lines such as:
+#   Target: "track2.flac" - missing.
+#   Target: "track1.flac" - damaged. Found 659 of 666 data blocks.
+#   Target: "track3.flac" - found.
+#
+# These are emitted in the middle of the "Scanning: nn.n%" progress spam,
+# separated by carriage returns. Python's universal-newline handling turns
+# those carriage returns into line breaks, so each Target line reaches us
+# intact.
+TARGET_RE = re.compile(
+    r'^Target:\s+"(?P<name>.+)"\s+-\s+(?P<state>missing|damaged|found|empty|misnamed)\b'
+    r'\.?\s*(?P<rest>.*)$'
+)
+
+BLOCKS_RE = re.compile(r"Found\s+(\d+)\s+of\s+(\d+)\s+data blocks")
+
+# par2 reports progress as e.g. "Scanning: 22.3%" or "Repairing: 45.6%",
+# separated by carriage returns. Parsing these lets us show a real progress
+# bar instead of an indeterminate spinner, so verbose mode is not the only
+# way to see that something is happening.
+PROGRESS_RE = re.compile(
+    r"^(?P<phase>Loading|Scanning|Repairing|Constructing|Solving|Computing|Processing|Writing)"
+    r":\s+(?P<pct>\d+(?:\.\d+)?)%"
+)
+
+# Human-readable names for the progress phases.
+PHASE_LABELS = {
+    "Loading": "Loading recovery data",
+    "Scanning": "Scanning files",
+    "Repairing": "Repairing",
+    "Constructing": "Constructing",
+    "Solving": "Solving matrix",
+    "Computing": "Computing",
+    "Processing": "Processing",
+    "Writing": "Writing",
+}
+
+
+def parse_progress(line: str) -> Optional[Tuple[str, float]]:
+    """Return (phase, fraction 0..1) for a par2 progress line, else None."""
+    m = PROGRESS_RE.match(line.strip())
+    if not m:
+        return None
+    try:
+        pct = float(m.group("pct"))
+    except ValueError:
+        return None
+    return m.group("phase"), max(0.0, min(1.0, pct / 100.0))
+
+# Cap how many individual filenames we print per item, so that a badly
+# damaged folder of 500 tracks does not produce an unreadable wall of text.
+MAX_DETAIL_LINES = 25
+
+
+class DamagedFile(NamedTuple):
+    """A source file that par2 reported as damaged."""
+
+    name: str
+    found_blocks: Optional[int]
+    total_blocks: Optional[int]
+
+    def describe(self) -> str:
+        if self.found_blocks is not None and self.total_blocks is not None:
+            return f"{self.name} ({self.found_blocks} of {self.total_blocks} blocks intact)"
+        return self.name
+
+
+@dataclass
+class ItemDetail:
+    """Per-file findings for a single PAR2 set."""
+
+    missing: List[str] = field(default_factory=list)
+    damaged: List[DamagedFile] = field(default_factory=list)
+    misnamed: List[str] = field(default_factory=list)
+    empty: List[str] = field(default_factory=list)
+    ok: List[str] = field(default_factory=list)
+    # Files confirmed good during par2's post-repair verification pass.
+    verified_after_repair: List[str] = field(default_factory=list)
+
+    def has_problems(self) -> bool:
+        return bool(self.missing or self.damaged or self.misnamed or self.empty)
+
+    def affected_count(self) -> int:
+        return len(self.missing) + len(self.damaged) + len(self.misnamed) + len(self.empty)
+
+
+class Par2OutputParser:
+    """
+    Streams par2 output lines and records what happened to each source file.
+
+    par2 prints Target lines twice during a repair: once while scanning the
+    existing files, and once more under "Verifying repaired files:". Only the
+    first pass describes the original damage, so the two phases are tracked
+    separately.
+    """
+
+    def __init__(self) -> None:
+        self.detail = ItemDetail()
+        self._post_repair = False
+
+    def feed(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped:
+            return
+
+        if stripped.startswith("Verifying repaired files:"):
+            self._post_repair = True
+            return
+
+        m = TARGET_RE.match(stripped)
+        if not m:
+            return
+
+        name = m.group("name")
+        state = m.group("state")
+        rest = m.group("rest") or ""
+
+        if self._post_repair:
+            # In this phase par2 only re-checks the files it just rewrote.
+            if state == "found" and name not in self.detail.verified_after_repair:
+                self.detail.verified_after_repair.append(name)
+            return
+
+        if state == "missing":
+            if name not in self.detail.missing:
+                self.detail.missing.append(name)
+        elif state == "damaged":
+            blocks = BLOCKS_RE.search(rest)
+            found = int(blocks.group(1)) if blocks else None
+            total = int(blocks.group(2)) if blocks else None
+            if all(d.name != name for d in self.detail.damaged):
+                self.detail.damaged.append(DamagedFile(name, found, total))
+        elif state == "misnamed":
+            if name not in self.detail.misnamed:
+                self.detail.misnamed.append(name)
+        elif state == "empty":
+            if name not in self.detail.empty:
+                self.detail.empty.append(name)
+        elif state == "found":
+            if name not in self.detail.ok:
+                self.detail.ok.append(name)
+
+
+def _cap(lines: List[str]) -> List[str]:
+    """Trim an over-long detail list, noting how many entries were hidden."""
+    if len(lines) <= MAX_DETAIL_LINES:
+        return lines
+    hidden = len(lines) - MAX_DETAIL_LINES
+    return lines[:MAX_DETAIL_LINES] + [f"… and {_plural(hidden, 'more file')}"]
+
+
+def describe_problems(detail: ItemDetail) -> List[str]:
+    """Human-readable lines describing what is wrong with a PAR2 set."""
+    lines: List[str] = []
+    for name in detail.missing:
+        lines.append(f"missing:  {name}")
+    for d in detail.damaged:
+        lines.append(f"damaged:  {d.describe()}")
+    for name in detail.misnamed:
+        lines.append(f"misnamed: {name}")
+    for name in detail.empty:
+        lines.append(f"empty:    {name}")
+    return _cap(lines)
+
+
+def describe_repairs(detail: ItemDetail) -> List[str]:
+    """Human-readable lines describing what a repair actually restored."""
+    lines: List[str] = []
+    for name in detail.missing:
+        lines.append(f"restored: {name} (was missing)")
+    for d in detail.damaged:
+        if d.found_blocks is not None and d.total_blocks is not None:
+            lost = d.total_blocks - d.found_blocks
+            lines.append(
+                f"restored: {d.name} (was damaged, {_plural(lost, 'block')} rebuilt)"
+            )
+        else:
+            lines.append(f"restored: {d.name} (was damaged)")
+    for name in detail.misnamed:
+        lines.append(f"renamed:  {name} (was misnamed)")
+    for name in detail.empty:
+        lines.append(f"restored: {name} (was empty)")
+    return _cap(lines)
+
+
+def _indent(lines: List[str], prefix: str) -> List[str]:
+    return [f"{prefix}{line}" for line in lines]
+
+
+def remove_par2_backups(
+    folder: Optional[str],
+    detail: ItemDetail,
+    since_ts: float,
+) -> List[str]:
+    """
+    Remove the ".1" backup copies par2 leaves behind for repaired files.
+
+    par2 renames each *damaged* original to "<name>.1" (or ".2" if ".1" is
+    taken) before writing the repaired version. Missing files leave no backup.
+
+    We deliberately do NOT use par2's own -p flag: it purges the entire .par2
+    recovery set along with the backups, which would destroy the very parity
+    data this application exists to maintain.
+
+    Only files created during this job (mtime at or after `since_ts`) are
+    removed, so a pre-existing file that happens to be called
+    "track.flac.1" is left alone.
+    """
+    if not folder:
+        return []
+
+    removed: List[str] = []
+    candidates = [d.name for d in detail.damaged] + list(detail.empty)
+
+    for name in candidates:
+        for n in range(1, 10):
+            path = os.path.join(folder, f"{name}.{n}")
+            if not os.path.isfile(path):
+                continue
+            try:
+                # Allow a second of slack for coarse filesystem timestamps.
+                if os.path.getmtime(path) < since_ts - 1.0:
+                    continue
+                os.remove(path)
+                removed.append(f"{name}.{n}")
+            except OSError:
+                pass
+
+    return removed
+
+
 # -----------------------------------------------------------------------------
 # Configuration file handling (config.ini)
 # -----------------------------------------------------------------------------
 
+def _migrate_legacy_config() -> None:
+    """
+    One-time migration of config.ini from the application folder to the
+    XDG config directory. The original file is left in place, harmlessly.
+    """
+    if CONFIG_FILE.exists():
+        return
+    if not LEGACY_CONFIG_FILE.exists():
+        return
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(LEGACY_CONFIG_FILE, CONFIG_FILE)
+    except Exception as e:  # pragma: no cover - best effort only
+        print(f"Par2Guard: could not migrate old config.ini: {e}", file=sys.stderr)
+
+
+def _write_config(cp: configparser.ConfigParser) -> None:
+    """Write the config file, tolerating a read-only or missing directory."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        with CONFIG_FILE.open("w", encoding="utf-8") as f:
+            cp.write(f)
+    except Exception as e:
+        print(f"Par2Guard: could not save settings to {CONFIG_FILE}: {e}", file=sys.stderr)
+
+
 def load_config() -> configparser.ConfigParser:
     """
-    Load or initialize config.ini in the application directory.
+    Load or initialise config.ini, migrating from the old location if needed.
 
     Ensures all required default keys exist.
     """
+    _migrate_legacy_config()
+
     cp = configparser.ConfigParser()
-    if not CONFIG_FILE.exists():
-        cp["defaults"] = DEFAULTS.copy()
-        with CONFIG_FILE.open("w", encoding="utf-8") as f:
-            cp.write(f)
-    cp.read(CONFIG_FILE, encoding="utf-8")
+    if CONFIG_FILE.exists():
+        try:
+            cp.read(CONFIG_FILE, encoding="utf-8")
+        except Exception as e:
+            print(f"Par2Guard: could not read {CONFIG_FILE}: {e}", file=sys.stderr)
+
     if "defaults" not in cp:
-        cp["defaults"] = DEFAULTS.copy()
+        cp["defaults"] = {}
+
     changed = False
+
+    # Migrate the old kilobyte-based block size key to a byte-based one.
+    # The old key silently rounded custom sizes to the nearest kilobyte.
+    if "block_size_kb" in cp["defaults"] and "block_size_bytes" not in cp["defaults"]:
+        kb = _coerce_int(cp["defaults"]["block_size_kb"], 0)
+        cp["defaults"]["block_size_bytes"] = str(kb * 1024)
+        changed = True
+    if "block_size_kb" in cp["defaults"]:
+        del cp["defaults"]["block_size_kb"]
+        changed = True
+
     for k, v in DEFAULTS.items():
         if k not in cp["defaults"]:
             cp["defaults"][k] = v
             changed = True
-    if changed:
-        with CONFIG_FILE.open("w", encoding="utf-8") as f:
-            cp.write(f)
+
+    if changed or not CONFIG_FILE.exists():
+        _write_config(cp)
+
     return cp
 
 
@@ -138,8 +474,7 @@ def cfg_get(key: str, fallback: str) -> str:
 
 def cfg_set(key: str, value: str) -> None:
     CONFIG["defaults"][key] = value
-    with CONFIG_FILE.open("w", encoding="utf-8") as f:
-        CONFIG.write(f)
+    _write_config(CONFIG)
 
 
 # -----------------------------------------------------------------------------
@@ -177,7 +512,7 @@ def create_file_dialog(
 
 def par2_set_key_from_filename(name: str) -> str:
     """
-    Normalize PAR2 filenames to a set key.
+    Normalise PAR2 filenames to a set key.
 
     Groups:
       Album.par2
@@ -224,10 +559,13 @@ class LogPane(Gtk.Box):
 
     def append(self, text: str) -> None:
         """Append text and scroll to the end."""
-        end_iter = self.buffer.get_end_iter()
-        self.buffer.insert(end_iter, text)
+        self.buffer.insert(self.buffer.get_end_iter(), text)
+        # Scroll using a temporary mark, then delete it. Creating an unnamed
+        # mark on every append and never deleting it leaks marks steadily
+        # through a long verbose run.
         mark = self.buffer.create_mark(None, self.buffer.get_end_iter(), False)
         self.textview.scroll_mark_onscreen(mark)
+        self.buffer.delete_mark(mark)
 
     def _on_copy(self, *_: Any) -> None:
         """Copy entire log buffer to clipboard."""
@@ -240,6 +578,19 @@ class LogPane(Gtk.Box):
 # Runner: sequential PAR2 execution engine
 # -----------------------------------------------------------------------------
 
+# A job is: (argv, cwd, mode, label, ref)
+#   ref is an optional path back to the .par2 file, used so that verify
+#   results can be handed to the Repair tab.
+Job = Tuple[List[str], Optional[str], str, str, Optional[str]]
+
+class Result(NamedTuple):
+    """One finished job: its display label, its .par2 path, and what was found."""
+
+    label: str
+    ref: Optional[str]
+    detail: ItemDetail
+
+
 class Runner:
     """
     Runs jobs sequentially in a worker thread.
@@ -248,6 +599,7 @@ class Runner:
     - Provides a status line via `on_state`.
     - Emits per-job completion messages via `on_done_msg`.
     - Produces summaries for verify/repair batches.
+    - Reports the finished batch via `on_batch_done`.
     """
 
     def __init__(
@@ -256,22 +608,40 @@ class Runner:
         on_state: Callable[[Any], None],  # bool or status string
         on_done_msg: Callable[[str], None],
         is_verbose: Callable[[], bool],
+        on_batch_done: Optional[Callable[[str, Dict[str, List[Result]]], None]] = None,
+        on_progress: Optional[Callable[[str, float], None]] = None,
+        remove_backups: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.on_text = on_text
         self.on_state = on_state
         self.on_done_msg = on_done_msg
         self.is_verbose = is_verbose
+        self.on_batch_done = on_batch_done
+        self.on_progress = on_progress
+        self.remove_backups = remove_backups or (lambda: False)
 
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
-        # argv, cwd, mode, label
-        self._queue: List[Tuple[List[str], Optional[str], str, str]] = []
+        self._queue: List[Job] = []
         self._cancel_requested = False
 
         self._total_jobs = 0
         self._completed_jobs = 0
         self._batch_mode = ""
-        self._results: Dict[str, List[str]] = {}
+        self._results: Dict[str, List[Result]] = {}
+
+    @staticmethod
+    def _empty_results() -> Dict[str, List[Result]]:
+        return {
+            "verify_ok": [],
+            "verify_need_repair": [],
+            "verify_unrepairable": [],
+            "verify_failed": [],
+            "repair_repaired": [],
+            "repair_not_required": [],
+            "repair_unrepairable": [],
+            "repair_failed": [],
+        }
 
     def is_running(self) -> bool:
         """True if a subprocess is currently executing."""
@@ -283,13 +653,14 @@ class Runner:
         Cancel the current operation:
         - Clear queued jobs.
         - SIGINT the running process (if any).
+
+        The batch summary is suppressed for a cancelled run, since the
+        counts would be misleading.
         """
         with self._lock:
             self._cancel_requested = True
             p = self._proc
             self._queue.clear()
-            self._total_jobs = 0
-            self._completed_jobs = 0
 
         if p and p.poll() is None:
             try:
@@ -297,28 +668,26 @@ class Runner:
             except Exception:
                 pass
 
-
-    def run_many(
-        self,
-        jobs: List[Tuple[List[str], Optional[str], str, str]],
-    ) -> None:
+    def run_many(self, jobs: List[Job]) -> None:
         """Enqueue a batch of jobs and start processing."""
         if not jobs:
             return
 
         with self._lock:
+            # Refuse to start a second batch on top of a running one. The UI
+            # disables the buttons, but a fast double-click could otherwise
+            # slip through and scramble the counters and summary.
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            if self._queue:
+                return
+
+            self._cancel_requested = False
             self._queue.extend(jobs)
             self._total_jobs = len(self._queue)
             self._completed_jobs = 0
             self._batch_mode = jobs[0][2]
-            self._results = {
-                "verify_ok": [],
-                "verify_need_repair": [],
-                "verify_failed": [],
-                "repair_repaired": [],
-                "repair_not_required": [],
-                "repair_failed": [],
-            }
+            self._results = self._empty_results()
 
         mode = jobs[0][2]
         friendly = {
@@ -339,9 +708,10 @@ class Runner:
         cwd: Optional[str],
         mode: str,
         label: str = "",
+        ref: Optional[str] = None,
     ) -> None:
         """Convenience wrapper for running one job."""
-        self.run_many([(argv, cwd, mode, label or mode)])
+        self.run_many([(argv, cwd, mode, label or mode, ref)])
 
     def _kick(self) -> None:
         """
@@ -353,8 +723,7 @@ class Runner:
                 return
 
             if self._queue:
-                argv, cwd, mode, label = self._queue.pop(0)
-                self._cancel_requested = False
+                argv, cwd, mode, label, ref = self._queue.pop(0)
 
                 total = self._total_jobs
                 done = self._completed_jobs + 1
@@ -365,7 +734,7 @@ class Runner:
                     "create": "Creating",
                 }.get(mode, "Running")
 
-                # Log which item is being processed (requested UX improvement)
+                # Log which item is being processed.
                 if label:
                     GLib.idle_add(self.on_text, f"\n({label})\n")
 
@@ -374,32 +743,71 @@ class Runner:
                     f"{action} {done} / {total} items…  ({label})",
                 )
 
-                self._start(argv, cwd, mode, label)
+                self._start(argv, cwd, mode, label, ref)
                 return
 
-            # Queue empty: finish batch
+            # Queue empty: finish batch.
             mode = self._batch_mode
             completed = self._completed_jobs
             results = dict(self._results)
+            cancelled = self._cancel_requested
 
             self._batch_mode = ""
             self._total_jobs = 0
             self._completed_jobs = 0
 
-        if completed and mode in ("verify", "repair"):
+        if cancelled:
+            GLib.idle_add(self.on_text, "\nCancelled. Remaining items were not processed.\n")
+        elif completed and mode in ("verify", "repair"):
             summary = self._format_summary(mode, completed, results)
             GLib.idle_add(self.on_done_msg, summary)
 
+        if not cancelled and mode and self.on_batch_done is not None:
+            GLib.idle_add(self.on_batch_done, mode, results)
+
         GLib.idle_add(self.on_state, False)
 
-
-    def _start(self, argv: List[str], cwd: Optional[str], mode: str, label: str) -> None:
+    def _start(
+        self,
+        argv: List[str],
+        cwd: Optional[str],
+        mode: str,
+        label: str,
+        ref: Optional[str],
+    ) -> None:
         """Launch a subprocess in a worker thread and stream output."""
 
         def worker() -> None:
             tail: List[str] = []
             buf: List[str] = []
             last_flush = time.time()
+            parser = Par2OutputParser()
+            started_at = time.time()
+
+            # Progress throttling: par2 emits hundreds of progress lines per
+            # second. Pushing every one through GLib.idle_add would flood the
+            # main loop for no visible benefit.
+            last_phase = ""
+            last_frac = -1.0
+            last_progress_at = 0.0
+
+            def report_progress(line: str) -> None:
+                nonlocal last_phase, last_frac, last_progress_at
+                if self.on_progress is None:
+                    return
+                parsed = parse_progress(line)
+                if parsed is None:
+                    return
+                phase, frac = parsed
+                now = time.time()
+                changed_phase = phase != last_phase
+                moved = abs(frac - last_frac) >= 0.005
+                if not changed_phase and not moved:
+                    return
+                if not changed_phase and (now - last_progress_at) < 0.08:
+                    return
+                last_phase, last_frac, last_progress_at = phase, frac, now
+                GLib.idle_add(self.on_progress, phase, frac)
 
             def keep_tail(line: str) -> None:
                 tail.append(line)
@@ -426,10 +834,26 @@ class Runner:
                     "There are",
                     "All files are correct",
                     "Repair is required",
+                    "Repair is possible",
+                    "Repair is not possible",
+                    "Repair is not required",
+                    "Repair complete",
                     "Repair completed",
+                    "Repair failed",
                     "Repair not required",
                     "Verification complete",
                     "Parity files created successfully",
+                    "You need",
+                    # Error lines. Without these, a failing run in non-verbose
+                    # mode would tell the user to "see log for details" and
+                    # then show them a log with no details in it.
+                    "Could not",
+                    "Cannot",
+                    "Unable to",
+                    "Failed to",
+                    "Invalid",
+                    "Error",
+                    "ERROR",
                 )
 
                 return stripped.startswith(important_prefixes)
@@ -464,15 +888,18 @@ class Runner:
                         errors="replace",
                         bufsize=1,
                     )
+                    proc = self._proc
 
-                assert self._proc.stdout is not None
-                for line in self._proc.stdout:
+                assert proc.stdout is not None
+                for line in proc.stdout:
                     keep_tail(line)
+                    parser.feed(line)
+                    report_progress(line)
                     if should_show(line):
                         buf.append(line)
                     flush(False)
 
-                rc = self._proc.wait()
+                rc = proc.wait()
                 flush(True)
 
             except Exception as e:
@@ -481,19 +908,65 @@ class Runner:
             finally:
                 with self._lock:
                     self._proc = None
+                    cancelled = self._cancel_requested
 
-                msg, classification = self._summarize_one(mode, rc, tail, err)
+                # For a genuine failure in non-verbose mode, dump the captured
+                # output so the user actually has the "details" we point them at.
+                if (
+                    err is None
+                    and not cancelled
+                    and not self.is_verbose()
+                    and rc not in (PAR2_SUCCESS, PAR2_REPAIR_POSSIBLE, PAR2_REPAIR_NOT_POSSIBLE)
+                    and tail
+                ):
+                    detail = "".join(tail[-40:])
+                    GLib.idle_add(
+                        self.on_text,
+                        "\n──── par2 output (last lines) ────\n"
+                        + detail
+                        + "──────────────────────────────────\n",
+                    )
+
+                detail = parser.detail
+                msg, classification = self._summarize_one(mode, rc, tail, err, detail)
+
+                # Tidy up the "<name>.1" backups par2 leaves for damaged files.
+                if (
+                    mode == "repair"
+                    and rc == PAR2_SUCCESS
+                    and not cancelled
+                    and self.remove_backups()
+                ):
+                    removed = remove_par2_backups(cwd, detail, started_at)
+                    if removed:
+                        listing = "".join(f"  removed:  {n}\n" for n in _cap(removed))
+                        GLib.idle_add(
+                            self.on_text,
+                            f"\nRemoved {_plural(len(removed), 'backup file')} "
+                            f"left by par2:\n{listing}",
+                        )
 
                 with self._lock:
                     self._completed_jobs += 1
                     if classification:
-                        self._results[classification].append(label)
+                        self._results.setdefault(classification, []).append(
+                            Result(label, ref, detail)
+                        )
 
                 GLib.idle_add(self.on_done_msg, msg)
-                GLib.idle_add(self.on_state, False)
+                # Note: the batch state is only cleared in _kick(), when the
+                # queue is actually empty. Signalling "idle" here would flash
+                # "Ready" and re-enable the buttons between queued jobs.
                 self._kick()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _with_detail(msg: str, lines: List[str]) -> str:
+        """Attach indented per-file lines beneath a summary message."""
+        if not lines:
+            return msg
+        return "\n".join([msg] + _indent(lines, "  "))
 
     def _summarize_one(
         self,
@@ -501,6 +974,7 @@ class Runner:
         rc: int,
         tail: List[str],
         err: Optional[str],
+        detail: Optional[ItemDetail] = None,
     ) -> Tuple[str, str]:
         """
         Turn a completed subprocess run into a short user-friendly message.
@@ -508,24 +982,21 @@ class Runner:
         Returns:
           (message, classification_key)
         """
+        if detail is None:
+            detail = ItemDetail()
+
+        failed_key = {
+            "verify": "verify_failed",
+            "repair": "repair_failed",
+        }.get(mode, "")
+
         if err is not None:
             if "not found" in err.lower():
-                cls = (
-                    "verify_failed"
-                    if mode == "verify"
-                    else ("repair_failed" if mode == "repair" else "")
-                )
                 return (
                     "Error: 'par2' not found. Install it (Mint/Ubuntu): sudo apt install par2",
-                    cls,
+                    failed_key,
                 )
-
-            cls = (
-                "verify_failed"
-                if mode == "verify"
-                else ("repair_failed" if mode == "repair" else "")
-            )
-            return (f"Error: {err}", cls)
+            return (f"Error: {err}", failed_key)
 
         with self._lock:
             if self._cancel_requested:
@@ -533,88 +1004,171 @@ class Runner:
 
         joined = "".join(tail).lower()
 
-        if rc != 0:
-            if mode == "verify" and rc == 1:
-                # rc==1 can mean "repair required" (not necessarily a hard failure)
-                if "repair is required" in joined or "missing" in joined:
-                    return ("Verification complete. Repair is required.", "verify_need_repair")
-                return ("Verification complete.", "verify_ok")
-
-            cls = (
-                "verify_failed"
-                if mode == "verify"
-                else ("repair_failed" if mode == "repair" else "")
-            )
-            return (f"Operation failed (exit code {rc}). See log for details.", cls)
-
         if mode == "create":
-            return ("Parity files created successfully.", "")
+            if rc == PAR2_SUCCESS:
+                return ("Parity files created successfully.", "")
+            if "file already exists" in joined:
+                return (
+                    "Create failed: parity files already exist for this set. "
+                    "Delete them first, or re-run and choose 'Delete and recreate'.",
+                    "",
+                )
+            return (f"Create failed (par2 exit code {rc}). See log for details.", "")
+
+        problems = describe_problems(detail)
 
         if mode == "verify":
-            if "repair is required" in joined or "file not found" in joined or "missing" in joined:
-                return ("Verification complete. Repair is required.", "verify_need_repair")
-            if "all files are correct" in joined or "repair is not required" in joined:
-                return ("All files verified successfully. Repair not required.", "verify_ok")
-            return ("Verification complete.", "verify_ok")
+            # par2cmdline exit codes are authoritative here:
+            #   0 = all files correct
+            #   1 = damaged, but repair is possible
+            #   2 = damaged, and repair is NOT possible
+            if rc == PAR2_SUCCESS:
+                n = len(detail.ok)
+                extra = f" ({_plural(n, 'file')} checked)" if n else ""
+                return (
+                    f"All files verified successfully. Repair not required.{extra}",
+                    "verify_ok",
+                )
+            if rc == PAR2_REPAIR_POSSIBLE:
+                return (
+                    self._with_detail("Verification complete. Repair is required.", problems),
+                    "verify_need_repair",
+                )
+            if rc == PAR2_REPAIR_NOT_POSSIBLE:
+                return (
+                    self._with_detail(
+                        "DAMAGED — repair is NOT possible with the available recovery blocks.",
+                        problems,
+                    ),
+                    "verify_unrepairable",
+                )
+            return (
+                f"Verification failed (par2 exit code {rc}). See log for details.",
+                "verify_failed",
+            )
 
         if mode == "repair":
-            if "repair is not required" in joined:
-                return ("Repair not required.", "repair_not_required")
-            if "repair complete" in joined or "repair is complete" in joined:
-                return ("Repair completed successfully.", "repair_repaired")
-            return ("Repair complete.", "repair_repaired")
+            if rc == PAR2_SUCCESS:
+                # par2's own words decide the outcome; the parsed detail only
+                # shapes how we describe it. A repair that reported "complete"
+                # is a repair even if we failed to parse a single Target line.
+                if "repair is not required" in joined:
+                    return ("Repair not required.", "repair_not_required")
+                if not detail.has_problems() and "repair complete" not in joined:
+                    return ("Repair not required.", "repair_not_required")
+
+                count = detail.affected_count()
+                headline = (
+                    f"Repair completed successfully ({_plural(count, 'file')} restored)."
+                    if count
+                    else "Repair completed successfully."
+                )
+                return (
+                    self._with_detail(headline, describe_repairs(detail)),
+                    "repair_repaired",
+                )
+            if rc == PAR2_REPAIR_NOT_POSSIBLE:
+                return (
+                    self._with_detail(
+                        "DAMAGED — repair is NOT possible with the available recovery blocks.",
+                        problems,
+                    ),
+                    "repair_unrepairable",
+                )
+            if rc == PAR2_REPAIR_FAILED:
+                return (
+                    self._with_detail("Repair attempted but FAILED. See log for details.", problems),
+                    "repair_failed",
+                )
+            return (f"Repair failed (par2 exit code {rc}). See log for details.", "repair_failed")
 
         return ("Operation completed successfully.", "")
 
-    def _format_summary(self, mode: str, total: int, results: Dict[str, List[str]]) -> str:
-        """Build a human-readable end-of-batch summary for verify/repair runs."""
-        if mode == "verify":
-            ok = results.get("verify_ok", [])
-            need = results.get("verify_need_repair", [])
-            failed = results.get("verify_failed", [])
+    @staticmethod
+    def _bucket(results: Dict[str, List[Result]], key: str) -> List[Result]:
+        return results.get(key, [])
 
-            lines: List[str] = []
+    @staticmethod
+    def _section(
+        title: str,
+        items: List[Result],
+        describe: Optional[Callable[[ItemDetail], List[str]]] = None,
+    ) -> List[str]:
+        """
+        Render one summary section: each item's label, and beneath it the
+        individual files affected, so a whole-library sweep says exactly
+        which track was missing or damaged, not merely which folder.
+        """
+        if not items:
+            return []
+
+        out = [f"\n{title}\n"]
+        for item in items:
+            out.append(f"- {item.label}\n")
+            if describe is not None:
+                for line in describe(item.detail):
+                    out.append(f"    {line}\n")
+        return out
+
+    def _format_summary(self, mode: str, total: int, results: Dict[str, List[Result]]) -> str:
+        """Build a human-readable end-of-batch summary for verify/repair runs."""
+        lines: List[str] = []
+
+        if mode == "verify":
+            ok = self._bucket(results, "verify_ok")
+            need = self._bucket(results, "verify_need_repair")
+            unrep = self._bucket(results, "verify_unrepairable")
+            failed = self._bucket(results, "verify_failed")
+
+            affected = sum(r.detail.affected_count() for r in need + unrep)
+
             lines.append("\n──────── Verification Summary ────────\n")
-            lines.append(f"Checked: {total} items\n")
+            lines.append(f"Checked: {_plural(total, 'item')}\n")
             lines.append(f"OK: {len(ok)}\n")
             lines.append(f"Require repair: {len(need)}\n")
+            if unrep:
+                lines.append(f"Damaged, NOT repairable: {len(unrep)}\n")
             if failed:
                 lines.append(f"Failed: {len(failed)}\n")
+            if affected:
+                lines.append(f"Files affected: {affected}\n")
 
-            if need:
-                lines.append("\nItems requiring repair:\n")
-                for x in need:
-                    lines.append(f"- {x}\n")
-
-            if failed:
-                lines.append("\nFailed items:\n")
-                for x in failed:
-                    lines.append(f"- {x}\n")
+            lines += self._section("Items requiring repair:", need, describe_problems)
+            lines += self._section(
+                "Items damaged beyond repair (insufficient recovery blocks):",
+                unrep,
+                describe_problems,
+            )
+            lines += self._section("Failed items:", failed)
 
             lines.append("─────────────────────────────────────\n")
             return "".join(lines)
 
-        repaired = results.get("repair_repaired", [])
-        notreq = results.get("repair_not_required", [])
-        failed = results.get("repair_failed", [])
+        repaired = self._bucket(results, "repair_repaired")
+        notreq = self._bucket(results, "repair_not_required")
+        unrep = self._bucket(results, "repair_unrepairable")
+        failed = self._bucket(results, "repair_failed")
 
-        lines = []
+        restored = sum(r.detail.affected_count() for r in repaired)
+
         lines.append("\n──────── Repair Summary ────────\n")
-        lines.append(f"Processed: {total} items\n")
+        lines.append(f"Processed: {_plural(total, 'item')}\n")
         lines.append(f"Repaired: {len(repaired)}\n")
         lines.append(f"No repair needed: {len(notreq)}\n")
+        if unrep:
+            lines.append(f"Damaged, NOT repairable: {len(unrep)}\n")
         if failed:
             lines.append(f"Failed: {len(failed)}\n")
+        if restored:
+            lines.append(f"Files restored: {restored}\n")
 
-        if repaired:
-            lines.append("\nRepaired items:\n")
-            for x in repaired:
-                lines.append(f"- {x}\n")
-
-        if failed:
-            lines.append("\nFailed items:\n")
-            for x in failed:
-                lines.append(f"- {x}\n")
+        lines += self._section("Repaired items:", repaired, describe_repairs)
+        lines += self._section(
+            "Items damaged beyond repair (insufficient recovery blocks):",
+            unrep,
+            describe_problems,
+        )
+        lines += self._section("Failed items:", failed, describe_problems)
 
         lines.append("────────────────────────────────\n")
         return "".join(lines)
@@ -643,6 +1197,9 @@ class FileList(Gtk.Box):
         col.set_expand(True)
         self.view.append_column(col)
 
+        # Allow removing several entries at once.
+        self.view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+
         scroller = Gtk.ScrolledWindow()
         scroller.set_hexpand(True)
         scroller.set_vexpand(True)
@@ -666,7 +1223,7 @@ class FileList(Gtk.Box):
         self.btn_remove.connect("clicked", self._on_remove)
         self.btn_clear.connect("clicked", lambda *_: self.store.clear())
 
-        self.btn_remove.set_tooltip_text("Remove the selected entry from the list.")
+        self.btn_remove.set_tooltip_text("Remove the selected entries from the list.")
         self.btn_clear.set_tooltip_text("Remove all entries from the list.")
 
     def paths(self) -> List[str]:
@@ -682,10 +1239,12 @@ class FileList(Gtk.Box):
                 existing.add(p)
 
     def _on_remove(self, *_: Any) -> None:
-        """Remove the currently selected row."""
+        """Remove the currently selected rows."""
         sel = self.view.get_selection()
-        model, it = sel.get_selected()
-        if it is not None:
+        model, paths = sel.get_selected_rows()
+        # Remove from the bottom up so the remaining tree paths stay valid.
+        for tree_path in reversed(paths):
+            it = model.get_iter(tree_path)
             model.remove(it)
 
 
@@ -707,6 +1266,7 @@ class CreateTab(Gtk.Box):
         self._overwrite_confirmed = False
 
         grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        self.basic_grid = grid
 
         self.redundancy = Gtk.SpinButton.new_with_range(1, 100, 1)
         self.redundancy.set_value(_coerce_int(cfg_get("redundancy_percent", "10"), 10))
@@ -757,26 +1317,32 @@ class CreateTab(Gtk.Box):
         for t in self.blocksize_labels:
             self.blocksize_combo.append_text(t)
 
-        self.blocksize_custom = Gtk.SpinButton.new_with_range(1, 1024 * 1024 * 1024, 1)
+        # par2 requires a block size that is a multiple of 4 bytes, so step in 4s.
+        self.blocksize_custom = Gtk.SpinButton.new_with_range(4, 1024 * 1024 * 1024, 4)
         self.blocksize_custom.set_value(1024 * 1024)
         self.blocksize_custom.set_sensitive(False)
         self.blocksize_custom.set_tooltip_text(
-            "Block size must be divisible by 4 bytes.\n"
+            "Block size in bytes. Must be divisible by 4.\n"
             "Non-conforming values will be adjusted automatically."
         )
 
-        bs_kb = _coerce_int(cfg_get("block_size_kb", "0"), 0)
-        if bs_kb == 0:
+        # Block size is stored in bytes, so custom values survive a restart intact.
+        bs_bytes = _coerce_int(cfg_get("block_size_bytes", "0"), 0)
+        preset_map = {
+            64 * 1024: "64 KB",
+            128 * 1024: "128 KB",
+            256 * 1024: "256 KB",
+            512 * 1024: "512 KB",
+            1024 * 1024: "1 MB",
+        }
+        if bs_bytes <= 0:
             self.blocksize_combo.set_active(0)  # Auto
+        elif bs_bytes in preset_map:
+            self.blocksize_combo.set_active(self.blocksize_labels.index(preset_map[bs_bytes]))
         else:
-            label_map = {64: "64 KB", 128: "128 KB", 256: "256 KB", 512: "512 KB", 1024: "1 MB"}
-            label = label_map.get(bs_kb)
-            if label and label in self.blocksize_labels:
-                self.blocksize_combo.set_active(self.blocksize_labels.index(label))
-            else:
-                self.blocksize_combo.set_active(self.blocksize_labels.index("Custom…"))
-                self.blocksize_custom.set_value(bs_kb * 1024)
-                self.blocksize_custom.set_sensitive(True)
+            self.blocksize_combo.set_active(self.blocksize_labels.index("Custom…"))
+            self.blocksize_custom.set_value(bs_bytes)
+            self.blocksize_custom.set_sensitive(True)
 
         lbl_rm = Gtk.Label(label="Redundancy mode")
         lbl_rm.set_xalign(0)
@@ -876,7 +1442,7 @@ class CreateTab(Gtk.Box):
 
                 paths: List[str] = []
                 if self.chk_recursive.get_active():
-                    for p in base.rglob("*"):
+                    for p in sorted(base.rglob("*")):
                         if p.is_file() and not p.name.lower().endswith(".par2"):
                             paths.append(str(p))
                 else:
@@ -913,37 +1479,52 @@ class CreateTab(Gtk.Box):
             return 1024 * 1024
         return int(self.blocksize_custom.get_value())
 
+    def _group_files_by_folder(self) -> Dict[str, List[str]]:
+        """Group the selected files by containing folder (PAR2 sets are folder-scoped)."""
+        files = [p for p in self.filelist.paths() if not p.lower().endswith(".par2")]
+        groups: Dict[str, List[str]] = {}
+        for f in files:
+            groups.setdefault(os.path.dirname(f), []).append(f)
+        return groups
+
+    def _base_for_folder(self, folder: str, user_base: str, multi: bool) -> str:
+        """
+        The archive base name this folder will actually use.
+
+        This must agree exactly with the name passed to par2's -a option,
+        otherwise the overwrite check looks for the wrong files (and the
+        multi-disc naming scheme silently defeats it).
+        """
+        return derive_archive_base(folder=Path(folder), user_base=user_base, multi=multi)
+
     def _on_create(self, *_: Any) -> None:
         """
         Build one create job per folder (PAR2 sets are folder-scoped).
 
         If existing PAR2 files are found, prompt once to delete/recreate.
         """
-        files = [p for p in self.filelist.paths() if not p.lower().endswith(".par2")]
-        if not files:
+        groups = self._group_files_by_folder()
+        if not groups:
             self.log.append("Please add at least one file.\n")
             return
 
-        # Group files by folder so each folder produces a separate PAR2 set.
-        groups: Dict[str, List[str]] = {}
-        for f in files:
-            groups.setdefault(os.path.dirname(f), []).append(f)
-
         user_base = self.archive_name.get_text().strip()
+        multi = len(groups) > 1
 
         # Preflight check: detect existing PAR2 files unless overwrite is confirmed.
+        # The base name used here is the same one creation will use, including
+        # the derived "Album - Disc 1" form for disc subfolders.
         if not self._overwrite_confirmed:
             for folder in groups:
-                base = user_base or Path(folder).name
-                existing = self._existing_par2_files(folder, base)
-                if existing:
+                base = self._base_for_folder(folder, user_base, multi)
+                if par2_files_for_base(folder, base):
                     self.prompt_overwrite_existing_par2()
                     return
 
-        # Validate/normalize block size (par2 requires multiple of 4 bytes).
+        # Validate/normalise block size (par2 requires a multiple of 4 bytes).
         bs = self._get_blocksize_bytes()
         if bs is not None and bs % 4 != 0:
-            fixed = bs - (bs % 4)
+            fixed = max(4, bs - (bs % 4))
             self.log.append(
                 f"Block size adjusted from {bs} to {fixed} bytes "
                 "(must be divisible by 4).\n"
@@ -954,11 +1535,10 @@ class CreateTab(Gtk.Box):
         # Persist UI settings to config.
         cfg_set("redundancy_percent", str(int(self.redundancy.get_value())))
         cfg_set("create_mode", "recovery_blocks" if self.rb_blocks.get_active() else "redundancy")
-        cfg_set("block_size_kb", "0" if bs is None else str(bs // 1024))
+        cfg_set("block_size_bytes", "0" if bs is None else str(bs))
         cfg_set("recovery_blocks", str(int(self.recovery_blocks.get_value())))
 
-        jobs: List[Tuple[List[str], Optional[str], str, str]] = []
-        multi = len(groups) > 1
+        jobs: List[Job] = []
 
         if multi and user_base:
             self.log.append(
@@ -967,27 +1547,17 @@ class CreateTab(Gtk.Box):
 
         for folder, folder_files in sorted(groups.items()):
             cwd = folder
-            rel_files = [os.path.relpath(f, cwd) for f in folder_files]
+            rel_files = [os.path.relpath(f, cwd) for f in sorted(folder_files)]
 
-            # Label is folder name, used for status/log context.
-            folder_path = Path(cwd)
-            label = folder_path.name or "create"
-
-            # If user selected multiple folders, we force per-folder archive base name.
-            base_name = derive_archive_base(
-                folder=folder_path,
-                user_base=user_base,
-                multi=multi,
-            )
+            base_name = self._base_for_folder(folder, user_base, multi)
 
             # Use the actual archive name everywhere (log, status, summaries)
-            label = base_name
+            label = base_name or Path(cwd).name or "create"
 
             argv = [PAR2_BIN, "c"]
 
-            bs_now = self._get_blocksize_bytes()
-            if bs_now is not None:
-                argv.append(f"-s{bs_now}")
+            if bs is not None:
+                argv.append(f"-s{bs}")
 
             if self.rb_blocks.get_active():
                 argv.append(f"-c{int(self.recovery_blocks.get_value())}")
@@ -995,31 +1565,23 @@ class CreateTab(Gtk.Box):
                 argv.append(f"-r{int(self.redundancy.get_value())}")
 
             argv += ["-a", base_name]
+
+            # "--" terminates option parsing. Without it, any source file whose
+            # name begins with '-' (common with album-prefixed track names, e.g.
+            # Ed Sheeran's "- (Deluxe Edition)") is misread by par2 as an option.
+            argv += ["--"]
             argv += rel_files
 
-            jobs.append((argv, cwd, "create", label))
+            jobs.append((argv, cwd, "create", label, None))
 
         self.runner.run_many(jobs)
-
-    def _existing_par2_files(self, folder: str, base: str) -> List[str]:
-        """Return matching .par2 files in folder for a given base name."""
-        if not os.path.isdir(folder):
-            return []
-
-        matches: List[str] = []
-        for name in os.listdir(folder):
-            if not name.lower().endswith(".par2"):
-                continue
-            if base and name.startswith(base):
-                matches.append(name)
-        return matches
 
     def prompt_overwrite_existing_par2(self) -> None:
         """
         Ask once whether to delete/recreate existing PAR2 files.
 
         If the user agrees:
-        - delete all matching PAR2 files across all involved folders
+        - delete the matching PAR2 sets across all involved folders
         - then immediately resume creation.
         """
         dialog = Gtk.MessageDialog(
@@ -1052,15 +1614,15 @@ class CreateTab(Gtk.Box):
         self._on_create()
 
     def _delete_existing_par2_for_selection(self) -> None:
-        """Delete existing matching PAR2 files for all selected folders."""
-        files = self.filelist.paths()
-        if not files:
-            return
+        """
+        Delete the existing PAR2 sets for all selected folders.
 
-        # Build folder → files grouping, same as create.
-        groups: Dict[str, List[str]] = {}
-        for f in files:
-            groups.setdefault(os.path.dirname(f), []).append(f)
+        Only files that belong to the exact set being recreated are removed;
+        an unrelated set sharing a name prefix in the same folder is left alone.
+        """
+        groups = self._group_files_by_folder()
+        if not groups:
+            return
 
         user_base = self.archive_name.get_text().strip()
         multi = len(groups) > 1
@@ -1068,14 +1630,8 @@ class CreateTab(Gtk.Box):
         total_removed = 0
 
         for folder in groups:
-            # Determine which base name should be used in this folder.
-            base = user_base if (user_base and not multi) else Path(folder).name
-
-            for name in os.listdir(folder):
-                if not name.lower().endswith(".par2"):
-                    continue
-                if base and not name.startswith(base):
-                    continue
+            base = self._base_for_folder(folder, user_base, multi)
+            for name in par2_files_for_base(folder, base):
                 try:
                     os.remove(os.path.join(folder, name))
                     total_removed += 1
@@ -1084,7 +1640,8 @@ class CreateTab(Gtk.Box):
 
         if total_removed:
             self.log.append(
-                f"Deleted {total_removed} existing PAR2 file(s). Recreating parity sets…\n\n"
+                f"Deleted {_plural(total_removed, 'existing PAR2 file')}. "
+                "Recreating parity sets…\n\n"
             )
         else:
             self.log.append("No PAR2 files were deleted.\n")
@@ -1106,6 +1663,9 @@ class VerifyRepairTab(Gtk.Box):
         self.log = log
         self.mode = mode
 
+        # Populated after a verify batch: the .par2 paths that need repairing.
+        self.pending_repairs: List[str] = []
+
         self.par2list = FileList("PAR2 sets (.par2)")
         self.par2list.btn_add.connect("clicked", self._add_par2)
         self.par2list.btn_add_folder.connect("clicked", self._add_folder_par2)
@@ -1126,8 +1686,30 @@ class VerifyRepairTab(Gtk.Box):
         btnbox.pack_start(self.btn_run, False, False, 0)
         self.btn_run.connect("clicked", self._on_run)
 
+        # Only the Verify tab offers a hand-off to the Repair tab.
+        self.btn_send_repair: Optional[Gtk.Button] = None
+        if mode == "verify":
+            self.btn_send_repair = Gtk.Button.new_with_label("Send repairable items to Repair")
+            self.btn_send_repair.set_sensitive(False)
+            self.btn_send_repair.set_tooltip_text(
+                "Copy the items that need (and can be) repaired into the Repair tab."
+            )
+            self.btn_send_repair.connect("clicked", self._on_send_to_repair)
+            btnbox.pack_start(self.btn_send_repair, False, False, 0)
+
         self.pack_start(self.par2list, True, True, 0)
         self.pack_start(btnbox, False, False, 0)
+
+    def set_pending_repairs(self, paths: List[str]) -> None:
+        """Record the repairable items from the last verify run."""
+        self.pending_repairs = list(paths)
+        if self.btn_send_repair is not None:
+            self.btn_send_repair.set_sensitive(bool(paths))
+
+    def _on_send_to_repair(self, *_: Any) -> None:
+        if not self.pending_repairs:
+            return
+        self.win.send_to_repair(self.pending_repairs)
 
     def _add_par2(self, *_: Any) -> None:
         dialog = create_file_dialog(
@@ -1163,17 +1745,19 @@ class VerifyRepairTab(Gtk.Box):
             if folder:
                 self.win.session_path = folder
 
-                groups: Dict[str, List[Path]] = {}
+                # Group by (folder, set key) so that two sets with the same
+                # name in different folders are not merged into one entry.
+                groups: Dict[Tuple[str, str], List[Path]] = {}
                 for p in Path(folder).rglob("*.par2"):
                     if not p.is_file():
                         continue
                     key = par2_set_key_from_filename(p.name)
-                    groups.setdefault(key, []).append(p)
+                    groups.setdefault((str(p.parent), key), []).append(p)
 
                 chosen: List[str] = []
-                for key, files in groups.items():
+                for (parent, key), files in groups.items():
                     main = next((f for f in files if f.name == f"{key}.par2"), None)
-                    chosen.append(str(main if main else files[0]))
+                    chosen.append(str(main if main else sorted(files)[0]))
 
                 self.par2list.add_paths(sorted(chosen))
         dialog.destroy()
@@ -1184,20 +1768,154 @@ class VerifyRepairTab(Gtk.Box):
             self.log.append("Please add at least one .par2 file.\n")
             return
 
-        jobs: List[Tuple[List[str], Optional[str], str, str]] = []
+        if self.mode == "verify":
+            self.set_pending_repairs([])
+
+        jobs: List[Job] = []
         for par2 in par2s:
             cwd = os.path.dirname(par2)
             fname = os.path.basename(par2)
             label = par2_set_key_from_filename(fname) or Path(cwd).name
 
-            if self.mode == "verify":
-                argv = [PAR2_BIN, "V", "--", fname]
-                jobs.append((argv, cwd, "verify", label))
-            else:
-                argv = [PAR2_BIN, "R", "--", fname]
-                jobs.append((argv, cwd, "repair", label))
+            # "--" keeps par2 from treating a leading '-' in the filename as an option.
+            verb = "V" if self.mode == "verify" else "R"
+            argv = [PAR2_BIN, verb, "--", fname]
+            jobs.append((argv, cwd, self.mode, label, par2))
 
         self.runner.run_many(jobs)
+
+
+# -----------------------------------------------------------------------------
+# Preferences dialog
+# -----------------------------------------------------------------------------
+
+class PreferencesDialog(Gtk.Dialog):
+    """
+    Edit the persistent settings without hunting for config.ini.
+
+    Deliberately a validated form rather than a raw text editor: a typo in a
+    hand-edited INI file would otherwise surface as a crash on next launch.
+    """
+
+    def __init__(self, parent: "MainWindow") -> None:
+        super().__init__(title="Preferences", transient_for=parent, modal=True)
+        self.win = parent
+        self.add_buttons(
+            "Cancel", Gtk.ResponseType.CANCEL,
+            "Save", Gtk.ResponseType.OK,
+        )
+        self.set_default_size(560, -1)
+
+        box = self.get_content_area()
+        box.set_spacing(10)
+        box.set_border_width(12)
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=10)
+        grid.set_hexpand(True)
+
+        # Default folder
+        lbl_path = Gtk.Label(label="Default folder")
+        lbl_path.set_xalign(0)
+        self.entry_path = Gtk.Entry()
+        self.entry_path.set_hexpand(True)
+        self.entry_path.set_text(cfg_get("default_path", DEFAULTS["default_path"]))
+        btn_browse = Gtk.Button.new_with_label("Browse…")
+        btn_browse.connect("clicked", self._on_browse)
+
+        path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        path_box.pack_start(self.entry_path, True, True, 0)
+        path_box.pack_start(btn_browse, False, False, 0)
+
+        grid.attach(lbl_path, 0, 0, 1, 1)
+        grid.attach(path_box, 1, 0, 1, 1)
+
+        # Default redundancy
+        lbl_red = Gtk.Label(label="Default redundancy (%)")
+        lbl_red.set_xalign(0)
+        self.spin_red = Gtk.SpinButton.new_with_range(1, 100, 1)
+        self.spin_red.set_value(_coerce_int(cfg_get("redundancy_percent", "10"), 10))
+        grid.attach(lbl_red, 0, 1, 1, 1)
+        grid.attach(self.spin_red, 1, 1, 1, 1)
+
+        box.pack_start(grid, False, False, 0)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+
+        self.chk_verbose = Gtk.CheckButton.new_with_label("Verbose logging")
+        self.chk_verbose.set_active(cfg_get("verbose_logging", "0") == "1")
+        self.chk_verbose.set_tooltip_text(
+            "Show every line of PAR2 output, including progress lines."
+        )
+
+        self.chk_auto_repair = Gtk.CheckButton.new_with_label(
+            "Start repairing immediately when items are sent to the Repair tab"
+        )
+        self.chk_auto_repair.set_active(cfg_get("auto_repair_after_send", "0") == "1")
+        self.chk_auto_repair.set_tooltip_text(
+            "After a verify run, 'Send repairable items to Repair' will begin\n"
+            "the repair straight away instead of waiting for you to click Repair."
+        )
+
+        self.chk_backups = Gtk.CheckButton.new_with_label(
+            "Delete par2's backup files (*.1) after a successful repair"
+        )
+        self.chk_backups.set_active(cfg_get("remove_backups_after_repair", "0") == "1")
+        self.chk_backups.set_tooltip_text(
+            "When par2 repairs a damaged file it renames the original to\n"
+            "'<name>.1' and leaves it behind. This removes those backups.\n\n"
+            "Only backups created by the repair just performed are deleted.\n"
+            "Your .par2 recovery files are never touched."
+        )
+
+        box.pack_start(self.chk_verbose, False, False, 0)
+        box.pack_start(self.chk_auto_repair, False, False, 0)
+        box.pack_start(self.chk_backups, False, False, 0)
+
+        note = Gtk.Label()
+        note.set_markup(
+            "<small>Block size and redundancy mode are set on the Create tab "
+            "and are remembered automatically.\n"
+            f"Settings are stored in <tt>{GLib.markup_escape_text(str(CONFIG_FILE))}</tt></small>"
+        )
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.set_margin_top(8)
+        box.pack_start(note, False, False, 0)
+
+        self.show_all()
+
+    def _on_browse(self, *_: Any) -> None:
+        dialog = create_file_dialog(
+            self, "Select default folder", Gtk.FileChooserAction.SELECT_FOLDER,
+            self.entry_path.get_text().strip() or str(Path.home()),
+        )
+        if dialog.run() == Gtk.ResponseType.OK:
+            folder = dialog.get_filename()
+            if folder:
+                self.entry_path.set_text(folder)
+        dialog.destroy()
+
+    def save(self) -> None:
+        """Persist the settings and push them into the running UI."""
+        path = self.entry_path.get_text().strip()
+        if path and os.path.isdir(path):
+            cfg_set("default_path", path)
+
+        cfg_set("redundancy_percent", str(int(self.spin_red.get_value())))
+        cfg_set("verbose_logging", "1" if self.chk_verbose.get_active() else "0")
+        cfg_set(
+            "auto_repair_after_send",
+            "1" if self.chk_auto_repair.get_active() else "0",
+        )
+        cfg_set(
+            "remove_backups_after_repair",
+            "1" if self.chk_backups.get_active() else "0",
+        )
+
+        # Keep the live widgets in step with what was just saved.
+        self.win.apply_preferences(
+            verbose=self.chk_verbose.get_active(),
+            redundancy=int(self.spin_red.get_value()),
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -1210,6 +1928,12 @@ class MainWindow(Gtk.Window):
     def __init__(self) -> None:
         super().__init__(title=APP_TITLE)
         self.set_default_size(1160, 700)
+
+        if ICON_FILE.exists():
+            try:
+                self.set_icon_from_file(str(ICON_FILE))
+            except Exception:
+                pass
 
         # Session path: starts from config default, updates while app is open.
         self.session_path = cfg_get("default_path", DEFAULTS["default_path"])
@@ -1236,11 +1960,24 @@ class MainWindow(Gtk.Window):
         self.status = Gtk.Label(label="Ready")
         self.status.set_xalign(0)
 
+        # Real progress, parsed from par2's own percentage output. Without
+        # this the only feedback during a long repair is the spinner.
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_show_text(True)
+        self.progress.set_no_show_all(True)
+        self.progress.set_size_request(200, -1)
+        self.progress.set_valign(Gtk.Align.CENTER)
+
         footer.pack_start(self.spinner, False, False, 0)
         footer.pack_start(self.status, True, True, 0)
+        footer.pack_start(self.progress, False, False, 0)
+
+        # Mirror of the Verbose checkbox. The worker thread reads this plain
+        # bool rather than touching the GTK widget, which is not thread-safe.
+        self._verbose = cfg_get("verbose_logging", "0") == "1"
 
         self.chk_verbose = Gtk.CheckButton.new_with_label("Verbose")
-        self.chk_verbose.set_active(cfg_get("verbose_logging", "0") == "1")
+        self.chk_verbose.set_active(self._verbose)
         self.chk_verbose.set_tooltip_text(
             "Show detailed PAR2 output (progress lines, etc.).\n"
             "Disable for cleaner logs."
@@ -1258,33 +1995,44 @@ class MainWindow(Gtk.Window):
         self.btn_about.set_tooltip_text("About Par2Guard.")
         self.btn_about.connect("clicked", self._on_about)
 
+        self.btn_prefs = Gtk.Button.new_with_label("Preferences…")
+        self.btn_prefs.set_tooltip_text("Edit Par2Guard's saved settings.")
+        self.btn_prefs.connect("clicked", self._on_preferences)
+
         footer.pack_end(self.btn_about, False, False, 0)
+        footer.pack_end(self.btn_prefs, False, False, 0)
         footer.pack_end(self.btn_cancel, False, False, 0)
         footer.pack_end(self.chk_verbose, False, False, 0)
         outer.pack_end(footer, False, False, 0)
 
         def is_verbose() -> bool:
-            return self.chk_verbose.get_active()
+            return self._verbose
+
+        def remove_backups() -> bool:
+            return cfg_get("remove_backups_after_repair", "0") == "1"
 
         self.runner = Runner(
             on_text=self.log.append,
             on_state=self._on_state,
             on_done_msg=self._on_done_msg,
             is_verbose=is_verbose,
+            on_batch_done=self._on_batch_done,
+            on_progress=self._on_progress,
+            remove_backups=remove_backups,
         )
 
-        nb = Gtk.Notebook()
-        nb.set_scrollable(True)
+        self.nb = Gtk.Notebook()
+        self.nb.set_scrollable(True)
 
         self.tab_create = CreateTab(self, self.runner, self.log)
         self.tab_verify = VerifyRepairTab(self, self.runner, self.log, "verify")
         self.tab_repair = VerifyRepairTab(self, self.runner, self.log, "repair")
 
-        nb.append_page(self.tab_create, Gtk.Label(label="Create"))
-        nb.append_page(self.tab_verify, Gtk.Label(label="Verify"))
-        nb.append_page(self.tab_repair, Gtk.Label(label="Repair"))
+        self.nb.append_page(self.tab_create, Gtk.Label(label="Create"))
+        self.nb.append_page(self.tab_verify, Gtk.Label(label="Verify"))
+        self.nb.append_page(self.tab_repair, Gtk.Label(label="Repair"))
 
-        paned.pack1(nb, resize=True, shrink=False)
+        paned.pack1(self.nb, resize=True, shrink=False)
         paned.pack2(self.log, resize=True, shrink=False)
         paned.set_position(620)
 
@@ -1292,6 +2040,46 @@ class MainWindow(Gtk.Window):
             self.log.append("WARNING: 'par2' not found in PATH. Install it: sudo apt install par2\n")
 
         self.connect("delete-event", self._on_close)
+
+    def send_to_repair(self, par2_paths: List[str]) -> None:
+        """Copy verify results into the Repair tab and switch to it."""
+        self.tab_repair.par2list.add_paths(par2_paths)
+        self.nb.set_current_page(2)
+        self.log.append(
+            f"\nAdded {_plural(len(par2_paths), 'item')} to the Repair tab.\n"
+        )
+
+        if cfg_get("auto_repair_after_send", "0") == "1" and not self.runner.is_running():
+            self.log.append("Auto-repair is enabled — starting repair.\n")
+            self.tab_repair._on_run()
+
+    def apply_preferences(self, verbose: bool, redundancy: int) -> None:
+        """Push freshly-saved preferences into the live widgets."""
+        self._verbose = verbose
+        self.chk_verbose.set_active(verbose)
+        self.tab_create.redundancy.set_value(redundancy)
+
+    def _on_preferences(self, *_: Any) -> None:
+        dialog = PreferencesDialog(self)
+        if dialog.run() == Gtk.ResponseType.OK:
+            dialog.save()
+            self.log.append("Preferences saved.\n")
+        dialog.destroy()
+
+    def _on_progress(self, phase: str, fraction: float) -> bool:
+        """Update the footer progress bar from par2's own percentages."""
+        label = PHASE_LABELS.get(phase, phase)
+        self.progress.set_fraction(fraction)
+        self.progress.set_text(f"{label} {fraction * 100:.0f}%")
+        self.progress.show()
+        return False
+
+    def _on_batch_done(self, mode: str, results: Dict[str, List[Result]]) -> bool:
+        """Enable the Verify → Repair hand-off when there is something to repair."""
+        if mode == "verify":
+            refs = [r.ref for r in results.get("verify_need_repair", []) if r.ref]
+            self.tab_verify.set_pending_repairs(refs)
+        return False
 
     def _on_state(self, state: Any) -> bool:
         """
@@ -1304,6 +2092,10 @@ class MainWindow(Gtk.Window):
             self.status.set_text(state)
             self.spinner.show()
             self.spinner.start()
+            # A new job starts at zero rather than inheriting the last one's bar.
+            self.progress.set_fraction(0.0)
+            self.progress.set_text("Starting…")
+            self.progress.show()
             self.set_busy(True)
             return False
 
@@ -1312,6 +2104,8 @@ class MainWindow(Gtk.Window):
         if not running:
             self.spinner.stop()
             self.spinner.hide()
+            self.progress.hide()
+            self.progress.set_fraction(0.0)
             self.status.set_text("Ready")
             self.set_busy(False)
 
@@ -1331,22 +2125,21 @@ class MainWindow(Gtk.Window):
         else:
             self.log.append(f"\n{msg}\n")
 
-        # Keep the footer readable: show single-line messages only.
-        if "\n" in msg.strip():
-            self.status.set_text("Ready")
-        else:
-            self.status.set_text(msg)
+        # Keep the footer readable: a per-file breakdown belongs in the log,
+        # so show only the headline of a multi-line message.
+        headline = msg.strip().splitlines()
+        self.status.set_text(headline[0] if headline else "Ready")
 
         return False
 
     def _on_cancel(self, *_: Any) -> None:
         self.runner.cancel()
-        self.spinner.stop()
-        self.spinner.hide()
-        self.status.set_text("Cancelled")
+        self.status.set_text("Cancelling…")
+        self.btn_cancel.set_sensitive(False)
 
     def _on_toggle_verbose(self, *_: Any) -> None:
-        cfg_set("verbose_logging", "1" if self.chk_verbose.get_active() else "0")
+        self._verbose = self.chk_verbose.get_active()
+        cfg_set("verbose_logging", "1" if self._verbose else "0")
 
     def _on_about(self, *_: Any) -> None:
         d = Gtk.MessageDialog(
@@ -1362,7 +2155,7 @@ class MainWindow(Gtk.Window):
             "Uses the system 'par2' / par2cmdline tool.\n\n"
             "Inspired by the original PyPAR2 project:\n"
             "https://pypar2.fingelrest.net/\n\n"
-            f"Defaults can be changed by editing '{CONFIG_FILE.name}' in the application folder."
+            f"Defaults can be changed by editing:\n{CONFIG_FILE}"
         )
         d.run()
         d.destroy()
@@ -1380,8 +2173,14 @@ class MainWindow(Gtk.Window):
         self.tab_verify.btn_run.set_sensitive(not busy)
         self.tab_repair.btn_run.set_sensitive(not busy)
 
-        # Advanced options
+        if self.tab_verify.btn_send_repair is not None:
+            self.tab_verify.btn_send_repair.set_sensitive(
+                (not busy) and bool(self.tab_verify.pending_repairs)
+            )
+
+        # Create options
         self.tab_create.adv_expander.set_sensitive(not busy)
+        self.tab_create.basic_grid.set_sensitive(not busy)
 
         # File lists
         self.tab_create.filelist.set_sensitive(not busy)
@@ -1390,6 +2189,9 @@ class MainWindow(Gtk.Window):
 
         # Cancel button
         self.btn_cancel.set_sensitive(busy)
+
+        # Preferences would fight with a running job over the config file.
+        self.btn_prefs.set_sensitive(not busy)
 
 
 # -----------------------------------------------------------------------------
@@ -1404,4 +2206,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -23,8 +23,12 @@ Par2Guard provides:
   - items that were repaired or failed
 - Automatic creation of one PAR2 set per folder when multiple folders are selected
 - Automatically names PAR2 sets for multi-disc albums as “Album – disc N”
+- Names the exact files that are missing, damaged, or restored — not just the folder
+- Progress bar showing par2's real progress and current phase
+- Send repairable items straight from Verify to Repair, optionally starting at once
+- Optional cleanup of the `.1` backup files par2 leaves behind after a repair
 - GTK 3 desktop GUI with intuitive controls
-- Project-local configuration file (`config.ini`) for persistent settings
+- Preferences dialog for persistent settings
 
 ---
 
@@ -56,13 +60,17 @@ chmod +x par2guard.py
 ./par2guard.py
 ```
 
-On first run, a `config.ini` file will be created in the same directory.
+On first run, a configuration file is created at `~/.config/par2guard/config.ini`.
 
 ---
 
 ## Configuration
 
-Par2Guard uses a simple project-local configuration file named `config.ini`.
+Settings are stored at `~/.config/par2guard/config.ini` and are most easily
+changed from the **Preferences…** button in the application.
+
+If you previously ran Par2Guard 1.1.x, the old `config.ini` from the
+application folder is migrated automatically the first time 1.2.0 starts.
 
 Example:
 
@@ -71,13 +79,22 @@ Example:
 default_path=/home/youruser/Music
 redundancy_percent=10
 verbose_logging=0
+auto_repair_after_send=0
+remove_backups_after_repair=0
 ```
 
-- default_path – Starting folder used when file chooser dialogs open
-- redundancy_percent – Default redundancy percentage for PAR2 creation
-- verbose_logging – 0 for clean output, 1 to show full PAR2 progress
+- `default_path` – Starting folder used when file chooser dialogs open
+- `redundancy_percent` – Default redundancy percentage for PAR2 creation
+- `verbose_logging` – 0 for clean output, 1 to show full PAR2 progress
+- `auto_repair_after_send` – 1 to begin repairing as soon as items are sent
+  from the Verify tab to the Repair tab
+- `remove_backups_after_repair` – 1 to delete the `<name>.1` backup files par2
+  leaves behind after repairing a damaged file. Only backups created by the
+  repair just performed are removed; your `.par2` files are never touched.
 
-The app also remembers the last opened folder during the current session.
+Block size and redundancy mode are set on the Create tab and remembered
+automatically. The app also remembers the last opened folder during the
+current session.
 
 ---
 
