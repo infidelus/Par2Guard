@@ -2,6 +2,31 @@
 
 All notable changes to Par2Guard are documented in this file.
 
+## [1.4.0]
+
+### Added
+- **Right-click entries for every common Linux file manager**, not just Nemo:
+  Files (Nautilus), Dolphin, Caja, PCManFM/PCManFM-Qt and Thunar. Preferences
+  lists the file managers found on the system and which ones have the entries.
+- Separate **Add / update** and **Remove** buttons. Add / update can be run
+  again after installing another file manager or moving the application folder.
+- On Dolphin, Caja, PCManFM and Thunar, **Verify PAR2 sets** also appears on
+  `.par2` files, as it already did on Nemo.
+
+### Fixed
+- Long lines in the log, such as the right-click setup messages or long file
+  paths, now wrap to the width of the log pane instead of running off the edge.
+
+### Notes
+- Thunar keeps all right-click actions in one file, `~/.config/Thunar/uca.xml`.
+  Par2Guard adds its entries alongside the user's own, saves a backup as
+  `uca.xml.par2guard-backup`, and removes only its own entries.
+- In Files (Nautilus) the entries appear under the **Scripts** submenu, which is
+  the only place Nautilus allows them without a compiled extension.
+- Caja needs the `caja-actions` package for the entries to appear.
+
+---
+
 ## [1.3.0]
 
 ### Added

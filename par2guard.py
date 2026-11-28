@@ -29,6 +29,8 @@ import threading
 import time
 import configparser
 import re
+import shlex
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, List, NamedTuple, Tuple, Dict, Any
@@ -49,7 +51,7 @@ from gi.repository import Gtk, Gdk, GLib, Gio
 
 APP_TITLE = "Par2Guard"
 APP_ID = "io.github.infidelus.Par2Guard"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 PAR2_BIN = "par2"
 
 APP_DIR = Path(__file__).resolve().parent
@@ -689,70 +691,387 @@ def build_par2_jobs(par2_paths: List[str], mode: str) -> List["Job"]:
 
 
 # -----------------------------------------------------------------------------
-# File manager (Nemo) right-click integration
+# File manager right-click integration
 # -----------------------------------------------------------------------------
+#
+# Every Linux file manager has its own way of adding right-click entries:
+#
+#   Nemo (Cinnamon)         ~/.local/share/nemo/actions/*.nemo_action
+#   Nautilus (GNOME)        ~/.local/share/nautilus/scripts/  (a "Scripts" submenu)
+#   Dolphin (KDE)           ~/.local/share/kio/servicemenus/*.desktop  (must be executable)
+#   Caja (MATE), PCManFM    ~/.local/share/file-manager/actions/*.desktop  (shared format)
+#   Thunar (Xfce)           ~/.config/Thunar/uca.xml  (shared with the user's own actions)
+#
+# All of them call this script with --create or --verify and the selected
+# paths. Each points at this copy of the script, so they must be re-added if
+# the application folder moves.
 
-NEMO_ACTIONS_DIR = Path(GLib.get_user_data_dir()) / "nemo" / "actions"
-NEMO_ACTION_FILES = {
-    "create": NEMO_ACTIONS_DIR / "par2guard-create.nemo_action",
-    "verify": NEMO_ACTIONS_DIR / "par2guard-verify.nemo_action",
-}
+FM_CREATE_NAME = "Create PAR2 parity set"
+FM_VERIFY_NAME = "Verify PAR2 sets"
+FM_CREATE_TIP = "Protect the selected folder(s) with Par2Guard"
+FM_VERIFY_TIP = "Verify the PAR2 sets in the selected folder(s) with Par2Guard"
+FM_ICON = "security-high"
+PAR2_MIME = "application/x-par2"
+THUNAR_ID_PREFIX = "par2guard-"
 
 
-def _exec_line(flag: str) -> str:
-    """The Exec= command for a Nemo action, quoted for paths with spaces."""
-    script = str(Path(__file__).resolve())
-    return f'"{sys.executable}" "{script}" {flag} %F'
+def _data_dir() -> Path:
+    return Path(GLib.get_user_data_dir())
 
 
-def nemo_actions_installed() -> bool:
-    return all(p.exists() for p in NEMO_ACTION_FILES.values())
+def _config_dir() -> Path:
+    return Path(GLib.get_user_config_dir())
 
 
-def install_nemo_actions() -> Tuple[bool, str]:
-    """
-    Add "Create PAR2 parity set" and "Verify PAR2 sets" to Nemo's right-click
-    menu. Nemo watches its actions folder, so the entries appear without a
-    restart. The actions point at this copy of the script, so re-install them
-    if the application folder is moved.
-    """
-    create = (
-        "[Nemo Action]\n"
-        "Name=Create PAR2 parity set\n"
-        "Comment=Protect the selected folder(s) with Par2Guard\n"
-        f"Exec={_exec_line('--create')}\n"
-        "Icon-Name=security-high\n"
-        "Selection=notnone\n"
-        "Extensions=dir;\n"
-        "Quote=double\n"
+def _script_path() -> str:
+    return str(Path(__file__).resolve())
+
+
+def _exec_quote(arg: str) -> str:
+    """Quote one argument for a desktop-entry style Exec line."""
+    for ch in ("\\", '"', "`", "$"):
+        arg = arg.replace(ch, "\\" + ch)
+    return f'"{arg}"'
+
+
+def _exec_command(flag: str, files_code: str) -> str:
+    """e.g. '"/usr/bin/python3" "/path/par2guard.py" --create %F'"""
+    return f"{_exec_quote(sys.executable)} {_exec_quote(_script_path())} {flag} {files_code}"
+
+
+def _keyfile_value(value: str) -> str:
+    """Escape a value for a key file (.desktop / .nemo_action): backslashes double."""
+    return value.replace("\\", "\\\\")
+
+
+def _write(path: Path, text: str, executable: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    if executable:
+        path.chmod(0o755)
+
+
+# --- Nemo ---------------------------------------------------------------------
+
+def _nemo_files() -> Dict[str, Path]:
+    d = _data_dir() / "nemo" / "actions"
+    return {
+        "create": d / "par2guard-create.nemo_action",
+        "verify": d / "par2guard-verify.nemo_action",
+    }
+
+
+def _nemo_install() -> None:
+    files = _nemo_files()
+    for key, name, tip, flag, ext in (
+        ("create", FM_CREATE_NAME, FM_CREATE_TIP, "--create", "dir;"),
+        ("verify", FM_VERIFY_NAME, FM_VERIFY_TIP, "--verify", "dir;par2;"),
+    ):
+        _write(files[key], (
+            "[Nemo Action]\n"
+            f"Name={name}\n"
+            f"Comment={tip}\n"
+            f"Exec={_keyfile_value(_exec_command(flag, '%F'))}\n"
+            f"Icon-Name={FM_ICON}\n"
+            "Selection=notnone\n"
+            f"Extensions={ext}\n"
+            "Quote=double\n"
+        ))
+
+
+# --- Nautilus -----------------------------------------------------------------
+
+def _nautilus_files() -> Dict[str, Path]:
+    # Nautilus uses the script's file name as its menu label.
+    d = _data_dir() / "nautilus" / "scripts"
+    return {
+        "create": d / "Par2Guard - Create parity set",
+        "verify": d / "Par2Guard - Verify PAR2 sets",
+    }
+
+
+def _nautilus_script(flag: str) -> str:
+    cmd = " ".join(shlex.quote(a) for a in (sys.executable, _script_path(), flag))
+    # Nautilus lists the selected paths one per line in an environment
+    # variable. Splitting on newlines only keeps paths with spaces intact.
+    return (
+        "#!/bin/sh\n"
+        "# Added by Par2Guard. Remove it from Par2Guard's Preferences.\n"
+        "IFS='\n'\n"
+        "set -f\n"
+        'if [ -n "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" ]; then\n'
+        "    set -- $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n"
+        "fi\n"
+        f'exec {cmd} "$@"\n'
     )
-    verify = (
-        "[Nemo Action]\n"
-        "Name=Verify PAR2 sets\n"
-        "Comment=Verify the PAR2 sets in the selected folder(s) with Par2Guard\n"
-        f"Exec={_exec_line('--verify')}\n"
-        "Icon-Name=security-high\n"
-        "Selection=notnone\n"
-        "Extensions=dir;par2;\n"
-        "Quote=double\n"
+
+
+def _nautilus_install() -> None:
+    files = _nautilus_files()
+    _write(files["create"], _nautilus_script("--create"), executable=True)
+    _write(files["verify"], _nautilus_script("--verify"), executable=True)
+
+
+# --- Dolphin ------------------------------------------------------------------
+
+def _dolphin_files() -> Dict[str, Path]:
+    d = _data_dir() / "kio" / "servicemenus"
+    return {
+        "folders": d / "par2guard-folders.desktop",
+        "par2": d / "par2guard-par2.desktop",
+    }
+
+
+def _dolphin_menu(mime: str, actions: List[Tuple[str, str, str, str]]) -> str:
+    ids = "".join(f"{a[0]};" for a in actions)
+    text = (
+        "[Desktop Entry]\n"
+        "Type=Service\n"
+        "ServiceTypes=KonqPopupMenu/Plugin\n"
+        f"MimeType={mime};\n"
+        f"Actions={ids}\n"
+        "X-KDE-Priority=TopLevel\n"
     )
-    try:
-        NEMO_ACTIONS_DIR.mkdir(parents=True, exist_ok=True)
-        NEMO_ACTION_FILES["create"].write_text(create, encoding="utf-8")
-        NEMO_ACTION_FILES["verify"].write_text(verify, encoding="utf-8")
-    except OSError as e:
-        return False, f"Could not install the file manager actions: {e}"
-    return True, "Added Par2Guard to Nemo's right-click menu."
+    for action_id, name, flag, icon in actions:
+        text += (
+            f"\n[Desktop Action {action_id}]\n"
+            f"Name={name}\n"
+            f"Icon={icon}\n"
+            f"Exec={_keyfile_value(_exec_command(flag, '%F'))}\n"
+        )
+    return text
 
 
-def uninstall_nemo_actions() -> Tuple[bool, str]:
+def _dolphin_install() -> None:
+    files = _dolphin_files()
+    create = ("par2guardCreate", FM_CREATE_NAME, "--create", FM_ICON)
+    verify = ("par2guardVerify", FM_VERIFY_NAME, "--verify", FM_ICON)
+    # Plasma ignores service menus that are not marked executable.
+    _write(files["folders"], _dolphin_menu("inode/directory", [create, verify]), executable=True)
+    _write(files["par2"], _dolphin_menu(PAR2_MIME, [verify]), executable=True)
+
+
+# --- Caja and PCManFM (shared FileManager-Actions format) ----------------------
+
+def _fma_files() -> Dict[str, Path]:
+    d = _data_dir() / "file-manager" / "actions"
+    return {
+        "create": d / "par2guard-create.desktop",
+        "verify": d / "par2guard-verify.desktop",
+    }
+
+
+def _fma_action(name: str, tip: str, flag: str, mimes: List[str]) -> str:
+    profiles = [f"p{i}" for i in range(len(mimes))]
+    text = (
+        "[Desktop Entry]\n"
+        "Type=Action\n"
+        f"Name={name}\n"
+        f"Tooltip={tip}\n"
+        f"Icon={FM_ICON}\n"
+        f"Profiles={''.join(p + ';' for p in profiles)}\n"
+    )
+    for profile, mime in zip(profiles, mimes):
+        text += (
+            f"\n[X-Action-Profile {profile}]\n"
+            f"MimeTypes={mime};\n"
+            f"Exec={_keyfile_value(_exec_command(flag, '%F'))}\n"
+        )
+    return text
+
+
+def _fma_install() -> None:
+    files = _fma_files()
+    _write(files["create"], _fma_action(
+        FM_CREATE_NAME, FM_CREATE_TIP, "--create", ["inode/directory"]))
+    _write(files["verify"], _fma_action(
+        FM_VERIFY_NAME, FM_VERIFY_TIP, "--verify", ["inode/directory", PAR2_MIME]))
+
+
+# --- Thunar -------------------------------------------------------------------
+
+def _thunar_file() -> Path:
+    return _config_dir() / "Thunar" / "uca.xml"
+
+
+def _thunar_default_file() -> Optional[Path]:
+    """Thunar's system-wide default uca.xml, used to seed a new user file."""
+    dirs = os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg"
+    for d in dirs.split(":"):
+        p = Path(d) / "Thunar" / "uca.xml"
+        if p.is_file():
+            return p
+    return None
+
+
+def _thunar_load() -> "ET.ElementTree":
+    """
+    Load the user's uca.xml, or Thunar's default if there is none yet.
+
+    Starting from an empty file instead would make Thunar's own default
+    actions (such as "Open Terminal Here") disappear.
+    """
+    user = _thunar_file()
+    source = user if user.is_file() else _thunar_default_file()
+    if source is None:
+        return ET.ElementTree(ET.Element("actions"))
+    return ET.parse(source)
+
+
+def _thunar_strip_ours(root: "ET.Element") -> int:
+    removed = 0
+    for action in list(root.findall("action")):
+        uid = (action.findtext("unique-id") or "").strip()
+        if uid.startswith(THUNAR_ID_PREFIX):
+            root.remove(action)
+            removed += 1
+    return removed
+
+
+def _thunar_action(uid: str, name: str, tip: str, flag: str, patterns: str, kinds: List[str]) -> "ET.Element":
+    action = ET.Element("action")
+    for tag, text in (
+        ("icon", FM_ICON),
+        ("name", name),
+        ("submenu", ""),
+        ("unique-id", THUNAR_ID_PREFIX + uid),
+        ("command", _exec_command(flag, "%F")),
+        ("description", tip),
+        ("range", ""),
+        ("patterns", patterns),
+    ):
+        ET.SubElement(action, tag).text = text
+    for kind in kinds:
+        ET.SubElement(action, kind)
+    return action
+
+
+def _thunar_save(tree: "ET.ElementTree") -> None:
+    user = _thunar_file()
+    user.parent.mkdir(parents=True, exist_ok=True)
+    if user.is_file():
+        shutil.copy2(user, user.with_name("uca.xml.par2guard-backup"))
+    ET.indent(tree, space="  ")
+    tree.write(user, encoding="UTF-8", xml_declaration=True)
+
+
+def _thunar_install() -> None:
+    tree = _thunar_load()
+    root = tree.getroot()
+    _thunar_strip_ours(root)
+    root.append(_thunar_action(
+        "create", FM_CREATE_NAME, FM_CREATE_TIP, "--create", "*", ["directories"]))
+    # Thunar matches one pattern per action, so folders and .par2 files each
+    # get their own Verify entry. Only one ever shows for a given selection.
+    root.append(_thunar_action(
+        "verify-folders", FM_VERIFY_NAME, FM_VERIFY_TIP, "--verify", "*", ["directories"]))
+    root.append(_thunar_action(
+        "verify-par2", FM_VERIFY_NAME, FM_VERIFY_TIP, "--verify", "*.par2", ["other-files"]))
+    _thunar_save(tree)
+
+
+def _thunar_uninstall() -> None:
+    if not _thunar_file().is_file():
+        return
+    tree = ET.parse(_thunar_file())
+    if _thunar_strip_ours(tree.getroot()):
+        _thunar_save(tree)
+
+
+def _thunar_installed() -> bool:
     try:
-        for p in NEMO_ACTION_FILES.values():
+        if not _thunar_file().is_file():
+            return False
+        root = ET.parse(_thunar_file()).getroot()
+    except (OSError, ET.ParseError):
+        return False
+    return any(
+        (a.findtext("unique-id") or "").startswith(THUNAR_ID_PREFIX)
+        for a in root.findall("action")
+    )
+
+
+# --- Registry -----------------------------------------------------------------
+
+class FileManagerSupport(NamedTuple):
+    key: str
+    name: str
+    binaries: Tuple[str, ...]
+    files: Optional[Callable[[], Dict[str, Path]]]
+    install: Callable[[], None]
+
+    def present(self) -> bool:
+        return any(shutil.which(b) for b in self.binaries)
+
+    def installed(self) -> bool:
+        if self.files is None:
+            return _thunar_installed()
+        return all(p.exists() for p in self.files().values())
+
+    def uninstall(self) -> None:
+        if self.files is None:
+            _thunar_uninstall()
+            return
+        for p in self.files().values():
             if p.exists():
                 p.unlink()
-    except OSError as e:
-        return False, f"Could not remove the file manager actions: {e}"
-    return True, "Removed Par2Guard from Nemo's right-click menu."
+
+
+FILE_MANAGERS: List[FileManagerSupport] = [
+    FileManagerSupport("nemo", "Nemo", ("nemo",), _nemo_files, _nemo_install),
+    FileManagerSupport("nautilus", "Files (Nautilus)", ("nautilus",), _nautilus_files, _nautilus_install),
+    FileManagerSupport("dolphin", "Dolphin", ("dolphin",), _dolphin_files, _dolphin_install),
+    # Caja and PCManFM read the same files, so they share an installer.
+    FileManagerSupport("caja", "Caja", ("caja",), _fma_files, _fma_install),
+    FileManagerSupport("pcmanfm", "PCManFM", ("pcmanfm", "pcmanfm-qt"), _fma_files, _fma_install),
+    FileManagerSupport("thunar", "Thunar", ("thunar",), None, _thunar_install),
+]
+
+
+def detected_file_managers() -> List[FileManagerSupport]:
+    return [fm for fm in FILE_MANAGERS if fm.present()]
+
+
+def file_manager_actions_installed() -> bool:
+    """True if the entries are in place for at least one installed file manager."""
+    return any(fm.installed() for fm in detected_file_managers())
+
+
+def install_file_manager_actions() -> Tuple[bool, str]:
+    """Add the right-click entries for every file manager found on this system."""
+    found = detected_file_managers()
+    if not found:
+        return False, "No supported file manager was found."
+    done: List[str] = []
+    failed: List[str] = []
+    for fm in found:
+        try:
+            fm.install()
+            done.append(fm.name)
+        except (OSError, ET.ParseError) as e:
+            failed.append(f"{fm.name} ({e})")
+    msg = ""
+    if done:
+        msg = (
+            f"Added Par2Guard to the right-click menu in {', '.join(done)}. "
+            "A file manager that was already open may need restarting first."
+        )
+    if failed:
+        msg += (" " if msg else "") + f"Could not add it to: {'; '.join(failed)}."
+    return not failed, msg
+
+
+def uninstall_file_manager_actions() -> Tuple[bool, str]:
+    """Remove the right-click entries from every supported file manager."""
+    failed: List[str] = []
+    for fm in FILE_MANAGERS:
+        try:
+            fm.uninstall()
+        except (OSError, ET.ParseError) as e:
+            failed.append(f"{fm.name} ({e})")
+    if failed:
+        return False, f"Could not remove the right-click entries from: {'; '.join(failed)}."
+    return True, "Removed Par2Guard from the right-click menus."
 
 
 # -----------------------------------------------------------------------------
@@ -768,6 +1087,13 @@ class LogPane(Gtk.Box):
         self.textview = Gtk.TextView()
         self.textview.set_editable(False)
         self.textview.set_monospace(True)
+        # Wrap long lines (messages, long paths) to the width of the pane
+        # rather than letting them run off the edge. WORD_CHAR breaks
+        # between words where it can, and mid-word only for something too
+        # long to fit, such as a long path.
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.set_left_margin(4)
+        self.textview.set_right_margin(4)
         self.buffer = self.textview.get_buffer()
 
         scroller = Gtk.ScrolledWindow()
@@ -2250,30 +2576,45 @@ class PreferencesDialog(Gtk.Dialog):
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
 
         fm_title = Gtk.Label()
-        fm_title.set_markup("<b>File manager</b>")
+        fm_title.set_markup("<b>File manager right-click menu</b>")
         fm_title.set_xalign(0)
 
         fm_desc = Gtk.Label(
             label="Adds \u201cCreate PAR2 parity set\u201d and \u201cVerify PAR2 sets\u201d "
-            "to the Nemo right-click menu for folders."
+            "to the right-click menu of each file manager found below."
         )
         fm_desc.set_xalign(0)
         fm_desc.set_line_wrap(True)
 
-        self.btn_nemo = Gtk.Button()
-        self.btn_nemo.connect("clicked", self._on_nemo_clicked)
-        self.lbl_nemo = Gtk.Label()
-        self.lbl_nemo.set_xalign(0)
-        self.lbl_nemo.set_line_wrap(True)
+        # One line per supported file manager found on this system.
+        self.lbl_fm_list = Gtk.Label()
+        self.lbl_fm_list.set_xalign(0)
+        self.lbl_fm_list.set_margin_start(12)
+
+        self.btn_fm = Gtk.Button.new_with_label("Add / update")
+        self.btn_fm.set_tooltip_text(
+            "Add the entries to every file manager listed. Run it again after\n"
+            "installing another file manager or moving Par2Guard's folder."
+        )
+        self.btn_fm.connect("clicked", self._on_fm_add)
+        self.btn_fm_remove = Gtk.Button.new_with_label("Remove")
+        self.btn_fm_remove.set_tooltip_text("Remove Par2Guard's entries from every file manager.")
+        self.btn_fm_remove.connect("clicked", self._on_fm_remove)
+        self.lbl_fm = Gtk.Label()
+        self.lbl_fm.set_xalign(0)
+        self.lbl_fm.set_line_wrap(True)
+        self.lbl_fm.set_max_width_chars(60)
 
         fm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        fm_row.pack_start(self.btn_nemo, False, False, 0)
-        fm_row.pack_start(self.lbl_nemo, True, True, 0)
+        fm_row.pack_start(self.btn_fm, False, False, 0)
+        fm_row.pack_start(self.btn_fm_remove, False, False, 0)
+        fm_row.pack_start(self.lbl_fm, True, True, 0)
 
         box.pack_start(fm_title, False, False, 0)
         box.pack_start(fm_desc, False, False, 0)
+        box.pack_start(self.lbl_fm_list, False, False, 0)
         box.pack_start(fm_row, False, False, 0)
-        self._refresh_nemo_button()
+        self._refresh_fm_section()
 
         note = Gtk.Label()
         note.set_markup(
@@ -2288,20 +2629,31 @@ class PreferencesDialog(Gtk.Dialog):
 
         self.show_all()
 
-    def _refresh_nemo_button(self) -> None:
-        if nemo_actions_installed():
-            self.btn_nemo.set_label("Remove from right-click menu")
-        else:
-            self.btn_nemo.set_label("Add to right-click menu")
+    def _refresh_fm_section(self) -> None:
+        found = detected_file_managers()
+        self.btn_fm_remove.set_sensitive(any(fm.installed() for fm in FILE_MANAGERS))
+        if not found:
+            self.lbl_fm_list.set_text("No supported file manager was found.")
+            self.btn_fm.set_sensitive(False)
+            return
 
-    def _on_nemo_clicked(self, *_: Any) -> None:
-        if nemo_actions_installed():
-            ok, msg = uninstall_nemo_actions()
-        else:
-            ok, msg = install_nemo_actions()
-        self.lbl_nemo.set_text(msg)
+        lines = []
+        for fm in found:
+            state = "added" if fm.installed() else "not added"
+            lines.append(f"\u2022 {fm.name}: {state}")
+        self.lbl_fm_list.set_text("\n".join(lines))
+        self.btn_fm.set_sensitive(True)
+
+    def _on_fm_add(self, *_: Any) -> None:
+        self._show_fm_result(*install_file_manager_actions())
+
+    def _on_fm_remove(self, *_: Any) -> None:
+        self._show_fm_result(*uninstall_file_manager_actions())
+
+    def _show_fm_result(self, ok: bool, msg: str) -> None:
+        self.lbl_fm.set_text(msg)
         self.win.log.append(msg + "\n")
-        self._refresh_nemo_button()
+        self._refresh_fm_section()
 
     def _on_backups_toggled(self, *_: Any) -> None:
         """Enable the disposal-method choice only when removal is enabled."""

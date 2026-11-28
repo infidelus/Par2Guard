@@ -27,7 +27,7 @@ Par2Guard provides:
 - Progress bar showing par2's real progress and current phase
 - Send repairable items straight from Verify to Repair, optionally starting at once
 - Optional removal of the corrupt original par2 leaves behind after a repair, to the rubbish bin by default
-- Right-click a folder in Nemo to create or verify parity sets
+- Right-click a folder to create or verify parity sets, in Nemo, Files (Nautilus), Dolphin, Caja, PCManFM or Thunar
 - Optional verify of each set straight after it is created
 - GTK 3 desktop GUI with intuitive controls
 - Preferences dialog for persistent settings
@@ -143,17 +143,30 @@ Only the main .par2 file is required — associated .vol*.par2 files are include
 
 ---
 
-## Right-click menu (Nemo)
+## Right-click menu
 
-In **Preferences…**, click **Add to right-click menu**. Nemo then offers:
+In **Preferences…**, click **Add / update**. Par2Guard adds two entries to the
+right-click menu of every supported file manager it finds:
 
 - **Create PAR2 parity set** on folders
 - **Verify PAR2 sets** on folders and `.par2` files
 
 Both open Par2Guard and start straight away. If Par2Guard is already open, the
 request goes to the open window and runs after any current job finishes.
-The menu entries point at the script's current location, so add them again
-if you move the application folder.
+
+| File manager | Desktop | Notes |
+|---|---|---|
+| Nemo | Cinnamon | |
+| Files (Nautilus) | GNOME | Under the **Scripts** submenu |
+| Dolphin | KDE Plasma | |
+| Caja | MATE | Needs the `caja-actions` package |
+| PCManFM / PCManFM-Qt | LXDE / LXQt | |
+| Thunar | Xfce | Added alongside your own custom actions, which are kept. A backup is saved as `uca.xml.par2guard-backup` |
+
+A file manager that was already open may need restarting before the entries
+appear. The entries point at the script's current location, so click
+**Add / update** again after moving the application folder or installing
+another file manager. **Remove** takes them all out again.
 
 The same actions are available from a terminal:
 
