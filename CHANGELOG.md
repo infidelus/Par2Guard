@@ -2,6 +2,42 @@
 
 All notable changes to Par2Guard are documented in this file.
 
+## [1.3.0]
+
+### Added
+- **Right-click integration for Nemo.** Preferences can add "Create PAR2 parity
+  set" (folders) and "Verify PAR2 sets" (folders and `.par2` files) to the file
+  manager's context menu. Both open Par2Guard and start immediately.
+- Command-line options `--create FOLDER...` and `--verify PATH...`, which the
+  right-click actions use.
+- Par2Guard is now single-instance: a second launch passes its folders to the
+  open window, where they run after any job already in progress.
+- Optional verify of each parity set straight after it is created.
+- Optional removal of the corrupt original par2 leaves behind after a repair
+  (`<name>.1`). It goes to the **rubbish bin** by default, so it can be
+  restored; permanent deletion is an explicit alternative. Uses `gio trash`, so
+  a file on another drive goes to that drive's own trash. Only files from the
+  repair just performed are touched, and `.par2` files never are.
+- A summary at the end of a multi-folder create, listing any that failed.
+
+### Changed
+- "Include subfolders when adding folders" is now a remembered setting in
+  Preferences rather than a checkbox on the Create tab, and is on by default.
+- The archive base name is now an optional override. Left empty, the box shows
+  the name each set will get.
+- Hidden files and folders (such as `.thumbnails` or `.directory`) are no
+  longer included in new parity sets.
+
+### Fixed
+- **Clear did not reset the archive base name**, so the next album's set was
+  given the previous album's name. Emptying the file list now clears it.
+- **Adding a lone disc folder named the set "Disc 1"** instead of
+  "Album - Disc 1", and adding a root folder recursively named a single album's
+  set after the root folder. The folder name is no longer copied into the
+  archive name box, so the per-folder naming always applies.
+
+---
+
 ## [1.2.0]
 
 ### Added

@@ -38,8 +38,9 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
 
-from gi.repository import Gtk, Gdk, GLib
+from gi.repository import Gtk, Gdk, GLib, Gio
 
 
 # -----------------------------------------------------------------------------
@@ -47,7 +48,8 @@ from gi.repository import Gtk, Gdk, GLib
 # -----------------------------------------------------------------------------
 
 APP_TITLE = "Par2Guard"
-APP_VERSION = "1.2.0"
+APP_ID = "io.github.infidelus.Par2Guard"
+APP_VERSION = "1.3.0"
 PAR2_BIN = "par2"
 
 APP_DIR = Path(__file__).resolve().parent
@@ -68,6 +70,9 @@ DEFAULTS = {
     # Workflow
     "auto_repair_after_send": "0",
     "remove_backups_after_repair": "0",
+    "backup_disposal": "trash",  # trash | delete
+    "recursive_add": "1",
+    "verify_after_create": "0",
     # Advanced create defaults
     "create_mode": "redundancy",  # redundancy | recovery_blocks
     "block_size_bytes": "0",  # 0 means "Auto"
@@ -352,46 +357,137 @@ def _indent(lines: List[str], prefix: str) -> List[str]:
     return [f"{prefix}{line}" for line in lines]
 
 
+def _trash_file(path: str) -> bool:
+    """
+    Send a single file to the desktop rubbish bin, recoverably.
+
+    Uses `gio trash` (part of GLib, present on Mint and any GNOME-based
+    desktop). gio follows the freedesktop trash specification, which means a
+    file on another mounted drive goes to that drive's own trash rather than
+    being silently moved across filesystems — important for a media library
+    spread over several disks.
+
+    Returns True if the file was trashed. Falls back to a spec-compliant
+    manual trash in the user's home trash only if `gio` is unavailable.
+    """
+    gio = shutil.which("gio")
+    if gio:
+        try:
+            result = subprocess.run(
+                [gio, "trash", "--", path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if result.returncode == 0:
+                return True
+            # gio failed (e.g. no trash available on that mount). Fall through
+            # to the manual home-trash fallback below.
+        except OSError:
+            pass
+
+    return _trash_file_fallback(path)
+
+
+def _trash_file_fallback(path: str) -> bool:
+    """
+    Minimal freedesktop-compliant move to the *home* trash.
+
+    This is only reached when `gio` is missing. It does not attempt per-drive
+    trash directories; a file on another mount is moved into the home trash,
+    which is still recoverable, just not on its original drive.
+    """
+    try:
+        trash_root = Path(GLib.get_user_data_dir()) / "Trash"
+        files_dir = trash_root / "files"
+        info_dir = trash_root / "info"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        info_dir.mkdir(parents=True, exist_ok=True)
+
+        src = Path(path)
+        base = src.name
+
+        # Avoid clobbering an existing trashed file of the same name.
+        dest_name = base
+        counter = 1
+        while (files_dir / dest_name).exists() or (info_dir / f"{dest_name}.trashinfo").exists():
+            dest_name = f"{base}.{counter}"
+            counter += 1
+
+        deletion_date = time.strftime("%Y-%m-%dT%H:%M:%S")
+        info = (
+            "[Trash Info]\n"
+            f"Path={src.resolve()}\n"
+            f"DeletionDate={deletion_date}\n"
+        )
+        (info_dir / f"{dest_name}.trashinfo").write_text(info, encoding="utf-8")
+        shutil.move(str(src), str(files_dir / dest_name))
+        return True
+    except Exception:
+        return False
+
+
 def remove_par2_backups(
     folder: Optional[str],
     detail: ItemDetail,
     since_ts: float,
-) -> List[str]:
+    to_trash: bool = True,
+) -> Tuple[List[str], List[str]]:
     """
-    Remove the ".1" backup copies par2 leaves behind for repaired files.
+    Dispose of the corrupt originals par2 leaves behind after a repair.
 
-    par2 renames each *damaged* original to "<name>.1" (or ".2" if ".1" is
-    taken) before writing the repaired version. Missing files leave no backup.
+    When par2 repairs a damaged file it renames the original to "<name>.1"
+    (or ".2" if ".1" is taken) and writes the repaired version back under the
+    real name. That ".1" file is the pre-repair, corrupt copy — redundant
+    once the repair has succeeded, but left sitting in the folder taking up
+    space. Missing files leave no such backup.
+
+    If `to_trash` is True the originals go to the desktop rubbish bin, so they
+    can be restored. Otherwise they are permanently deleted.
 
     We deliberately do NOT use par2's own -p flag: it purges the entire .par2
     recovery set along with the backups, which would destroy the very parity
     data this application exists to maintain.
 
     Only files created during this job (mtime at or after `since_ts`) are
-    removed, so a pre-existing file that happens to be called
-    "track.flac.1" is left alone.
+    touched, so a pre-existing file that happens to be called "track.flac.1"
+    is left alone.
+
+    Returns (disposed, failed): the names successfully binned/deleted, and the
+    names found but not disposed of.
     """
     if not folder:
-        return []
+        return [], []
 
-    removed: List[str] = []
+    disposed: List[str] = []
+    failed: List[str] = []
     candidates = [d.name for d in detail.damaged] + list(detail.empty)
 
     for name in candidates:
         for n in range(1, 10):
-            path = os.path.join(folder, f"{name}.{n}")
+            rel = f"{name}.{n}"
+            path = os.path.join(folder, rel)
             if not os.path.isfile(path):
                 continue
             try:
                 # Allow a second of slack for coarse filesystem timestamps.
                 if os.path.getmtime(path) < since_ts - 1.0:
                     continue
-                os.remove(path)
-                removed.append(f"{name}.{n}")
             except OSError:
-                pass
+                continue
 
-    return removed
+            if to_trash:
+                ok = _trash_file(path)
+            else:
+                try:
+                    os.remove(path)
+                    ok = True
+                except OSError:
+                    ok = False
+
+            (disposed if ok else failed).append(rel)
+
+    return disposed, failed
 
 
 # -----------------------------------------------------------------------------
@@ -522,6 +618,143 @@ def par2_set_key_from_filename(name: str) -> str:
     return stem.split(".vol", 1)[0]
 
 
+def _is_hidden(path: Path, root: Path) -> bool:
+    """True if any component of `path` below `root` starts with a dot."""
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    return any(part.startswith(".") for part in parts)
+
+
+def collect_files_for_create(folder: str, recursive: bool) -> List[str]:
+    """
+    Return the files in `folder` that should be protected by parity.
+
+    Existing .par2 files are skipped, as are hidden files and anything inside
+    hidden folders (".thumbnails", ".AppleDouble" and the like), which would
+    otherwise end up in the parity set and fail verification whenever the
+    desktop regenerates them.
+    """
+    base = Path(folder)
+    if not base.is_dir():
+        return []
+
+    candidates = base.rglob("*") if recursive else base.iterdir()
+    paths: List[str] = []
+    for p in sorted(candidates):
+        if not p.is_file():
+            continue
+        if p.name.lower().endswith(".par2"):
+            continue
+        if _is_hidden(p, base):
+            continue
+        paths.append(str(p))
+    return paths
+
+
+def find_par2_sets(folder: str) -> List[str]:
+    """
+    Scan `folder` recursively and return one .par2 path per PAR2 set.
+
+    Sets are grouped by (folder, set name) so two identically-named sets in
+    different folders stay separate. The main "<name>.par2" file is preferred
+    over a volume file where both exist.
+    """
+    groups: Dict[Tuple[str, str], List[Path]] = {}
+    for p in Path(folder).rglob("*.par2"):
+        if not p.is_file():
+            continue
+        key = par2_set_key_from_filename(p.name)
+        groups.setdefault((str(p.parent), key), []).append(p)
+
+    chosen: List[str] = []
+    for (_parent, key), files in groups.items():
+        main = next((f for f in files if f.name == f"{key}.par2"), None)
+        chosen.append(str(main if main else sorted(files)[0]))
+    return sorted(chosen)
+
+
+def build_par2_jobs(par2_paths: List[str], mode: str) -> List["Job"]:
+    """Build verify ("verify") or repair ("repair") jobs for .par2 files."""
+    verb = "V" if mode == "verify" else "R"
+    jobs: List[Job] = []
+    for par2 in par2_paths:
+        cwd = os.path.dirname(par2)
+        fname = os.path.basename(par2)
+        label = par2_set_key_from_filename(fname) or Path(cwd).name
+        # "--" keeps par2 from treating a leading '-' in the filename as an option.
+        jobs.append(([PAR2_BIN, verb, "--", fname], cwd, mode, label, par2))
+    return jobs
+
+
+# -----------------------------------------------------------------------------
+# File manager (Nemo) right-click integration
+# -----------------------------------------------------------------------------
+
+NEMO_ACTIONS_DIR = Path(GLib.get_user_data_dir()) / "nemo" / "actions"
+NEMO_ACTION_FILES = {
+    "create": NEMO_ACTIONS_DIR / "par2guard-create.nemo_action",
+    "verify": NEMO_ACTIONS_DIR / "par2guard-verify.nemo_action",
+}
+
+
+def _exec_line(flag: str) -> str:
+    """The Exec= command for a Nemo action, quoted for paths with spaces."""
+    script = str(Path(__file__).resolve())
+    return f'"{sys.executable}" "{script}" {flag} %F'
+
+
+def nemo_actions_installed() -> bool:
+    return all(p.exists() for p in NEMO_ACTION_FILES.values())
+
+
+def install_nemo_actions() -> Tuple[bool, str]:
+    """
+    Add "Create PAR2 parity set" and "Verify PAR2 sets" to Nemo's right-click
+    menu. Nemo watches its actions folder, so the entries appear without a
+    restart. The actions point at this copy of the script, so re-install them
+    if the application folder is moved.
+    """
+    create = (
+        "[Nemo Action]\n"
+        "Name=Create PAR2 parity set\n"
+        "Comment=Protect the selected folder(s) with Par2Guard\n"
+        f"Exec={_exec_line('--create')}\n"
+        "Icon-Name=security-high\n"
+        "Selection=notnone\n"
+        "Extensions=dir;\n"
+        "Quote=double\n"
+    )
+    verify = (
+        "[Nemo Action]\n"
+        "Name=Verify PAR2 sets\n"
+        "Comment=Verify the PAR2 sets in the selected folder(s) with Par2Guard\n"
+        f"Exec={_exec_line('--verify')}\n"
+        "Icon-Name=security-high\n"
+        "Selection=notnone\n"
+        "Extensions=dir;par2;\n"
+        "Quote=double\n"
+    )
+    try:
+        NEMO_ACTIONS_DIR.mkdir(parents=True, exist_ok=True)
+        NEMO_ACTION_FILES["create"].write_text(create, encoding="utf-8")
+        NEMO_ACTION_FILES["verify"].write_text(verify, encoding="utf-8")
+    except OSError as e:
+        return False, f"Could not install the file manager actions: {e}"
+    return True, "Added Par2Guard to Nemo's right-click menu."
+
+
+def uninstall_nemo_actions() -> Tuple[bool, str]:
+    try:
+        for p in NEMO_ACTION_FILES.values():
+            if p.exists():
+                p.unlink()
+    except OSError as e:
+        return False, f"Could not remove the file manager actions: {e}"
+    return True, "Removed Par2Guard from Nemo's right-click menu."
+
+
 # -----------------------------------------------------------------------------
 # Log pane widget (read-only scrolling log output)
 # -----------------------------------------------------------------------------
@@ -611,6 +844,8 @@ class Runner:
         on_batch_done: Optional[Callable[[str, Dict[str, List[Result]]], None]] = None,
         on_progress: Optional[Callable[[str, float], None]] = None,
         remove_backups: Optional[Callable[[], bool]] = None,
+        trash_backups: Optional[Callable[[], bool]] = None,
+        after_batch: Optional[Callable[[str, Dict[str, List["Result"]]], List["Job"]]] = None,
     ) -> None:
         self.on_text = on_text
         self.on_state = on_state
@@ -619,6 +854,14 @@ class Runner:
         self.on_batch_done = on_batch_done
         self.on_progress = on_progress
         self.remove_backups = remove_backups or (lambda: False)
+        # Whether disposal means "to the rubbish bin" (True) or permanent
+        # deletion (False). Defaults to binning, the safer choice.
+        self.trash_backups = trash_backups or (lambda: True)
+        # Called from the worker thread when a batch finishes. It may return a
+        # follow-up batch (e.g. verifying freshly created sets), which starts
+        # straight away without the UI dropping back to idle in between. It
+        # must not touch GTK widgets.
+        self.after_batch = after_batch
 
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
@@ -633,6 +876,8 @@ class Runner:
     @staticmethod
     def _empty_results() -> Dict[str, List[Result]]:
         return {
+            "create_ok": [],
+            "create_failed": [],
             "verify_ok": [],
             "verify_need_repair": [],
             "verify_unrepairable": [],
@@ -642,6 +887,12 @@ class Runner:
             "repair_unrepairable": [],
             "repair_failed": [],
         }
+
+    def is_busy(self) -> bool:
+        """True from the moment a batch is queued until it has fully finished."""
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            return running or bool(self._queue) or bool(self._batch_mode)
 
     def is_running(self) -> bool:
         """True if a subprocess is currently executing."""
@@ -673,14 +924,18 @@ class Runner:
         if not jobs:
             return
 
+        self._begin_batch(jobs)
+
+    def _begin_batch(self, jobs: List[Job], header: Optional[str] = None) -> bool:
+        """Queue a batch and start it. Returns False if one is already running."""
         with self._lock:
             # Refuse to start a second batch on top of a running one. The UI
             # disables the buttons, but a fast double-click could otherwise
             # slip through and scramble the counters and summary.
             if self._proc is not None and self._proc.poll() is None:
-                return
+                return False
             if self._queue:
-                return
+                return False
 
             self._cancel_requested = False
             self._queue.extend(jobs)
@@ -689,18 +944,19 @@ class Runner:
             self._batch_mode = jobs[0][2]
             self._results = self._empty_results()
 
-        mode = jobs[0][2]
-        friendly = {
-            "create": "Creating parity files",
-            "verify": "Verifying files",
-            "repair": "Repairing files",
-        }.get(mode, "Working")
+        if header is None:
+            header = {
+                "create": "Creating parity files",
+                "verify": "Verifying files",
+                "repair": "Repairing files",
+            }.get(jobs[0][2], "Working")
 
         GLib.idle_add(
             self.on_text,
-            f"\n──────── {friendly} ────────\n",
+            f"\n──────── {header} ────────\n",
         )
         self._kick()
+        return True
 
     def run_one(
         self,
@@ -761,9 +1017,22 @@ class Runner:
         elif completed and mode in ("verify", "repair"):
             summary = self._format_summary(mode, completed, results)
             GLib.idle_add(self.on_done_msg, summary)
+        elif completed > 1 and mode == "create":
+            GLib.idle_add(self.on_done_msg, self._format_create_summary(completed, results))
 
         if not cancelled and mode and self.on_batch_done is not None:
             GLib.idle_add(self.on_batch_done, mode, results)
+
+        if not cancelled and mode and self.after_batch is not None:
+            try:
+                follow_up = self.after_batch(mode, results) or []
+            except Exception as e:
+                GLib.idle_add(self.on_text, f"\nCould not queue follow-up jobs: {e}\n")
+                follow_up = []
+            if follow_up and self._begin_batch(
+                follow_up, header="Verifying newly created parity sets"
+            ):
+                return
 
         GLib.idle_add(self.on_state, False)
 
@@ -930,20 +1199,36 @@ class Runner:
                 detail = parser.detail
                 msg, classification = self._summarize_one(mode, rc, tail, err, detail)
 
-                # Tidy up the "<name>.1" backups par2 leaves for damaged files.
+                # Dispose of the corrupt originals par2 leaves behind for
+                # damaged files, once the repair has succeeded.
                 if (
                     mode == "repair"
                     and rc == PAR2_SUCCESS
                     and not cancelled
                     and self.remove_backups()
                 ):
-                    removed = remove_par2_backups(cwd, detail, started_at)
-                    if removed:
-                        listing = "".join(f"  removed:  {n}\n" for n in _cap(removed))
+                    to_trash = self.trash_backups()
+                    disposed, failed = remove_par2_backups(
+                        cwd, detail, started_at, to_trash=to_trash
+                    )
+                    if disposed:
+                        verb = "Moved" if to_trash else "Deleted"
+                        where = " to the rubbish bin" if to_trash else ""
+                        label_verb = "binned:  " if to_trash else "deleted: "
+                        listing = "".join(
+                            f"  {label_verb}{n}\n" for n in _cap(disposed)
+                        )
                         GLib.idle_add(
                             self.on_text,
-                            f"\nRemoved {_plural(len(removed), 'backup file')} "
-                            f"left by par2:\n{listing}",
+                            f"\n{verb} {_plural(len(disposed), 'corrupt original')}"
+                            f"{where}:\n{listing}",
+                        )
+                    if failed:
+                        listing = "".join(f"  failed:  {n}\n" for n in _cap(failed))
+                        GLib.idle_add(
+                            self.on_text,
+                            f"\nCould not dispose of "
+                            f"{_plural(len(failed), 'corrupt original')}:\n{listing}",
                         )
 
                 with self._lock:
@@ -1006,14 +1291,17 @@ class Runner:
 
         if mode == "create":
             if rc == PAR2_SUCCESS:
-                return ("Parity files created successfully.", "")
+                return ("Parity files created successfully.", "create_ok")
             if "file already exists" in joined:
                 return (
                     "Create failed: parity files already exist for this set. "
                     "Delete them first, or re-run and choose 'Delete and recreate'.",
-                    "",
+                    "create_failed",
                 )
-            return (f"Create failed (par2 exit code {rc}). See log for details.", "")
+            return (
+                f"Create failed (par2 exit code {rc}). See log for details.",
+                "create_failed",
+            )
 
         problems = describe_problems(detail)
 
@@ -1109,6 +1397,21 @@ class Runner:
                 for line in describe(item.detail):
                     out.append(f"    {line}\n")
         return out
+
+    def _format_create_summary(self, total: int, results: Dict[str, List[Result]]) -> str:
+        """End-of-batch summary for a multi-folder create run."""
+        ok = self._bucket(results, "create_ok")
+        failed = self._bucket(results, "create_failed")
+        lines = [
+            "\n──────── Create Summary ────────\n",
+            f"Processed: {_plural(total, 'item')}\n",
+            f"Created: {len(ok)}\n",
+        ]
+        if failed:
+            lines.append(f"Failed: {len(failed)}\n")
+        lines += self._section("Failed items:", failed)
+        lines.append("────────────────────────────────\n")
+        return "".join(lines)
 
     def _format_summary(self, mode: str, total: int, results: Dict[str, List[Result]]) -> str:
         """Build a human-readable end-of-batch summary for verify/repair runs."""
@@ -1271,15 +1574,15 @@ class CreateTab(Gtk.Box):
         self.redundancy = Gtk.SpinButton.new_with_range(1, 100, 1)
         self.redundancy.set_value(_coerce_int(cfg_get("redundancy_percent", "10"), 10))
 
+        # The archive base name is an optional override. Left empty, each set
+        # is named from its folder (including the "Album - Disc 1" form for
+        # disc subfolders); the placeholder shows the name that will be used.
         self.archive_name = Gtk.Entry()
-        self.archive_name.set_placeholder_text(
-            'e.g. "My Groovy Tunes" (base name, without .par2)'
+        self.archive_name.set_hexpand(True)
+        self.archive_name.set_tooltip_text(
+            "Leave empty to name each parity set after its folder.\n"
+            "Type a name to override it (single folder only)."
         )
-
-        self.chk_recursive = Gtk.CheckButton.new_with_label(
-            "Include subfolders when adding folders (recursive)"
-        )
-        self.chk_recursive.set_active(False)
 
         lbl_r = Gtk.Label(label="Redundancy (%)")
         lbl_r.set_xalign(0)
@@ -1290,7 +1593,6 @@ class CreateTab(Gtk.Box):
         grid.attach(self.redundancy, 1, 0, 1, 1)
         grid.attach(lbl_a, 0, 1, 1, 1)
         grid.attach(self.archive_name, 1, 1, 1, 1)
-        grid.attach(self.chk_recursive, 0, 2, 2, 1)
 
         # --- Advanced options (collapsed by default)
         self.adv_expander = Gtk.Expander(label="Advanced options")
@@ -1394,6 +1696,9 @@ class CreateTab(Gtk.Box):
         self.filelist = FileList("Files to protect")
         self.filelist.btn_add.connect("clicked", self._add_files)
         self.filelist.btn_add_folder.connect("clicked", self._add_folder)
+        self.filelist.store.connect("row-inserted", self._on_list_changed)
+        self.filelist.store.connect("row-deleted", self._on_list_changed)
+        self._refresh_name_hint()
 
         self.filelist.btn_add.set_tooltip_text("Add one or more files to protect with PAR2.")
         self.filelist.btn_add_folder.set_tooltip_text(
@@ -1434,24 +1739,58 @@ class CreateTab(Gtk.Box):
             folder = dialog.get_filename()
             if folder:
                 self.win.session_path = folder
-                base = Path(folder)
-
-                # Default archive base name to folder name if empty
-                if not self.archive_name.get_text().strip():
-                    self.archive_name.set_text(base.name)
-
-                paths: List[str] = []
-                if self.chk_recursive.get_active():
-                    for p in sorted(base.rglob("*")):
-                        if p.is_file() and not p.name.lower().endswith(".par2"):
-                            paths.append(str(p))
-                else:
-                    for p in sorted(base.iterdir()):
-                        if p.is_file() and not p.name.lower().endswith(".par2"):
-                            paths.append(str(p))
-
-                self.filelist.add_paths(paths)
+                self.add_folders([folder])
         dialog.destroy()
+
+    def add_folders(self, folders: List[str]) -> int:
+        """
+        Add every file in each folder, honouring the "include subfolders"
+        preference. Returns the number of files added.
+
+        The archive name is deliberately not filled in: an auto-filled bare
+        folder name ("Disc 1", or a root folder's name) would override the
+        derived per-folder naming.
+        """
+        recursive = cfg_get("recursive_add", "1") == "1"
+        before = len(self.filelist.paths())
+        found = 0
+        for folder in folders:
+            paths = collect_files_for_create(folder, recursive)
+            found += len(paths)
+            self.filelist.add_paths(paths)
+
+        if found == 0:
+            hint = "" if recursive else (
+                " Subfolders are not included — this can be changed in Preferences."
+            )
+            self.log.append(f"No files found to protect.{hint}\n")
+
+        return len(self.filelist.paths()) - before
+
+    def reset(self) -> None:
+        """Empty the file list and the archive name override."""
+        self.filelist.store.clear()
+        self.archive_name.set_text("")
+
+    def _on_list_changed(self, *_: Any) -> None:
+        # An empty list means the next album starts afresh: drop any name
+        # typed for the previous one, so it cannot be applied to the wrong set.
+        if len(self.filelist.store) == 0:
+            self.archive_name.set_text("")
+        self._refresh_name_hint()
+
+    def _refresh_name_hint(self) -> None:
+        """Show the name(s) creation will use when no override is typed."""
+        groups = self._group_files_by_folder()
+        if not groups:
+            hint = "Automatic — taken from the folder name"
+        elif len(groups) == 1:
+            folder = next(iter(groups))
+            name = derive_archive_base(Path(folder), "", False)
+            hint = f"Automatic: {name}"
+        else:
+            hint = f"Automatic — one set per folder ({len(groups)} folders)"
+        self.archive_name.set_placeholder_text(hint)
 
     def _on_blocksize_changed(self, *_: Any) -> None:
         label = self.blocksize_combo.get_active_text() or "Auto"
@@ -1572,7 +1911,9 @@ class CreateTab(Gtk.Box):
             argv += ["--"]
             argv += rel_files
 
-            jobs.append((argv, cwd, "create", label, None))
+            jobs.append(
+                (argv, cwd, "create", label, os.path.join(cwd, f"{base_name}.par2"))
+            )
 
         self.runner.run_many(jobs)
 
@@ -1744,23 +2085,26 @@ class VerifyRepairTab(Gtk.Box):
             folder = dialog.get_filename()
             if folder:
                 self.win.session_path = folder
-
-                # Group by (folder, set key) so that two sets with the same
-                # name in different folders are not merged into one entry.
-                groups: Dict[Tuple[str, str], List[Path]] = {}
-                for p in Path(folder).rglob("*.par2"):
-                    if not p.is_file():
-                        continue
-                    key = par2_set_key_from_filename(p.name)
-                    groups.setdefault((str(p.parent), key), []).append(p)
-
-                chosen: List[str] = []
-                for (parent, key), files in groups.items():
-                    main = next((f for f in files if f.name == f"{key}.par2"), None)
-                    chosen.append(str(main if main else sorted(files)[0]))
-
-                self.par2list.add_paths(sorted(chosen))
+                self.add_targets([folder])
         dialog.destroy()
+
+    def add_targets(self, paths: List[str]) -> int:
+        """
+        Add .par2 files directly, and scan folders for the PAR2 sets they
+        contain. Returns the number of sets added.
+        """
+        before = len(self.par2list.paths())
+        for path in paths:
+            if os.path.isdir(path):
+                self.par2list.add_paths(find_par2_sets(path))
+            elif path.lower().endswith(".par2") and os.path.isfile(path):
+                key = par2_set_key_from_filename(os.path.basename(path))
+                main = os.path.join(os.path.dirname(path), f"{key}.par2")
+                self.par2list.add_paths([main if os.path.isfile(main) else path])
+        added = len(self.par2list.paths()) - before
+        if added == 0:
+            self.log.append("No PAR2 sets found.\n")
+        return added
 
     def _on_run(self, *_: Any) -> None:
         par2s = self.par2list.paths()
@@ -1771,18 +2115,7 @@ class VerifyRepairTab(Gtk.Box):
         if self.mode == "verify":
             self.set_pending_repairs([])
 
-        jobs: List[Job] = []
-        for par2 in par2s:
-            cwd = os.path.dirname(par2)
-            fname = os.path.basename(par2)
-            label = par2_set_key_from_filename(fname) or Path(cwd).name
-
-            # "--" keeps par2 from treating a leading '-' in the filename as an option.
-            verb = "V" if self.mode == "verify" else "R"
-            argv = [PAR2_BIN, verb, "--", fname]
-            jobs.append((argv, cwd, self.mode, label, par2))
-
-        self.runner.run_many(jobs)
+        self.runner.run_many(build_par2_jobs(par2s, self.mode))
 
 
 # -----------------------------------------------------------------------------
@@ -1856,19 +2189,91 @@ class PreferencesDialog(Gtk.Dialog):
         )
 
         self.chk_backups = Gtk.CheckButton.new_with_label(
-            "Delete par2's backup files (*.1) after a successful repair"
+            "Remove the corrupt original after a successful repair"
         )
         self.chk_backups.set_active(cfg_get("remove_backups_after_repair", "0") == "1")
         self.chk_backups.set_tooltip_text(
             "When par2 repairs a damaged file it renames the original to\n"
-            "'<name>.1' and leaves it behind. This removes those backups.\n\n"
-            "Only backups created by the repair just performed are deleted.\n"
-            "Your .par2 recovery files are never touched."
+            "'<name>.1' and leaves it behind — the pre-repair, corrupt copy.\n"
+            "This clears it away once the repair has succeeded.\n\n"
+            "Only originals from the repair just performed are touched.\n"
+            "Your .par2 recovery files are never affected."
+        )
+        self.chk_backups.connect("toggled", self._on_backups_toggled)
+
+        # How to dispose of the corrupt original: bin (recoverable) or delete.
+        disposal = cfg_get("backup_disposal", "trash")
+        self.rb_trash = Gtk.RadioButton.new_with_label_from_widget(
+            None, "Send it to the rubbish bin (recoverable)"
+        )
+        self.rb_delete = Gtk.RadioButton.new_with_label_from_widget(
+            self.rb_trash, "Delete it permanently"
+        )
+        self.rb_trash.set_active(disposal != "delete")
+        self.rb_delete.set_active(disposal == "delete")
+
+        disposal_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        disposal_box.set_margin_start(24)
+        disposal_box.pack_start(self.rb_trash, False, False, 0)
+        disposal_box.pack_start(self.rb_delete, False, False, 0)
+
+        self.chk_recursive = Gtk.CheckButton.new_with_label(
+            "Include subfolders when adding folders"
+        )
+        self.chk_recursive.set_active(cfg_get("recursive_add", "1") == "1")
+        self.chk_recursive.set_tooltip_text(
+            "When on, adding a folder (or right-clicking one) picks up the\n"
+            "files in all its subfolders too, creating one parity set per\n"
+            "folder. Harmless for a single album; needed for a root folder."
+        )
+
+        self.chk_verify_after = Gtk.CheckButton.new_with_label(
+            "Verify each parity set after creating it"
+        )
+        self.chk_verify_after.set_active(cfg_get("verify_after_create", "0") == "1")
+        self.chk_verify_after.set_tooltip_text(
+            "Runs a verify straight after a successful create, as a check\n"
+            "that the new set reads back correctly. Roughly doubles the time."
         )
 
         box.pack_start(self.chk_verbose, False, False, 0)
+        box.pack_start(self.chk_recursive, False, False, 0)
+        box.pack_start(self.chk_verify_after, False, False, 0)
         box.pack_start(self.chk_auto_repair, False, False, 0)
         box.pack_start(self.chk_backups, False, False, 0)
+        box.pack_start(disposal_box, False, False, 0)
+
+        self._disposal_box = disposal_box
+        self._on_backups_toggled()
+
+        # --- File manager integration (acts immediately, not on Save)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+
+        fm_title = Gtk.Label()
+        fm_title.set_markup("<b>File manager</b>")
+        fm_title.set_xalign(0)
+
+        fm_desc = Gtk.Label(
+            label="Adds \u201cCreate PAR2 parity set\u201d and \u201cVerify PAR2 sets\u201d "
+            "to the Nemo right-click menu for folders."
+        )
+        fm_desc.set_xalign(0)
+        fm_desc.set_line_wrap(True)
+
+        self.btn_nemo = Gtk.Button()
+        self.btn_nemo.connect("clicked", self._on_nemo_clicked)
+        self.lbl_nemo = Gtk.Label()
+        self.lbl_nemo.set_xalign(0)
+        self.lbl_nemo.set_line_wrap(True)
+
+        fm_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        fm_row.pack_start(self.btn_nemo, False, False, 0)
+        fm_row.pack_start(self.lbl_nemo, True, True, 0)
+
+        box.pack_start(fm_title, False, False, 0)
+        box.pack_start(fm_desc, False, False, 0)
+        box.pack_start(fm_row, False, False, 0)
+        self._refresh_nemo_button()
 
         note = Gtk.Label()
         note.set_markup(
@@ -1882,6 +2287,25 @@ class PreferencesDialog(Gtk.Dialog):
         box.pack_start(note, False, False, 0)
 
         self.show_all()
+
+    def _refresh_nemo_button(self) -> None:
+        if nemo_actions_installed():
+            self.btn_nemo.set_label("Remove from right-click menu")
+        else:
+            self.btn_nemo.set_label("Add to right-click menu")
+
+    def _on_nemo_clicked(self, *_: Any) -> None:
+        if nemo_actions_installed():
+            ok, msg = uninstall_nemo_actions()
+        else:
+            ok, msg = install_nemo_actions()
+        self.lbl_nemo.set_text(msg)
+        self.win.log.append(msg + "\n")
+        self._refresh_nemo_button()
+
+    def _on_backups_toggled(self, *_: Any) -> None:
+        """Enable the disposal-method choice only when removal is enabled."""
+        self._disposal_box.set_sensitive(self.chk_backups.get_active())
 
     def _on_browse(self, *_: Any) -> None:
         dialog = create_file_dialog(
@@ -1910,6 +2334,15 @@ class PreferencesDialog(Gtk.Dialog):
             "remove_backups_after_repair",
             "1" if self.chk_backups.get_active() else "0",
         )
+        cfg_set(
+            "backup_disposal",
+            "delete" if self.rb_delete.get_active() else "trash",
+        )
+        cfg_set("recursive_add", "1" if self.chk_recursive.get_active() else "0")
+        cfg_set(
+            "verify_after_create",
+            "1" if self.chk_verify_after.get_active() else "0",
+        )
 
         # Keep the live widgets in step with what was just saved.
         self.win.apply_preferences(
@@ -1925,9 +2358,14 @@ class PreferencesDialog(Gtk.Dialog):
 class MainWindow(Gtk.Window):
     """Main application window (tabs + log pane + footer status)."""
 
-    def __init__(self) -> None:
+    def __init__(self, app: Optional[Gtk.Application] = None) -> None:
         super().__init__(title=APP_TITLE)
+        if app is not None:
+            self.set_application(app)
         self.set_default_size(1160, 700)
+
+        # Requests from the command line / file manager, run one at a time.
+        self._pending: List[Tuple[str, List[str]]] = []
 
         if ICON_FILE.exists():
             try:
@@ -2011,6 +2449,19 @@ class MainWindow(Gtk.Window):
         def remove_backups() -> bool:
             return cfg_get("remove_backups_after_repair", "0") == "1"
 
+        def trash_backups() -> bool:
+            return cfg_get("backup_disposal", "trash") != "delete"
+
+        def after_batch(mode: str, results: Dict[str, List[Result]]) -> List[Job]:
+            # Runs on the worker thread: reads config only, no GTK.
+            if mode != "create" or cfg_get("verify_after_create", "0") != "1":
+                return []
+            refs = [
+                r.ref for r in results.get("create_ok", [])
+                if r.ref and os.path.isfile(r.ref)
+            ]
+            return build_par2_jobs(refs, "verify")
+
         self.runner = Runner(
             on_text=self.log.append,
             on_state=self._on_state,
@@ -2019,6 +2470,8 @@ class MainWindow(Gtk.Window):
             on_batch_done=self._on_batch_done,
             on_progress=self._on_progress,
             remove_backups=remove_backups,
+            trash_backups=trash_backups,
+            after_batch=after_batch,
         )
 
         self.nb = Gtk.Notebook()
@@ -2058,6 +2511,47 @@ class MainWindow(Gtk.Window):
         self._verbose = verbose
         self.chk_verbose.set_active(verbose)
         self.tab_create.redundancy.set_value(redundancy)
+
+    def queue_request(self, action: str, paths: List[str]) -> None:
+        """Accept a create/verify request from the command line or Nemo."""
+        self._pending.append((action, paths))
+        # Busy if a job is running, or an earlier request is still waiting to
+        # start (two right-clicks in quick succession).
+        if self.runner.is_busy() or len(self._pending) > 1:
+            what = "Create" if action == "create" else "Verify"
+            self.log.append(
+                f"\n{what} request for {_plural(len(paths), 'item')} queued — "
+                "it will start when the current job finishes.\n"
+            )
+            return
+        GLib.idle_add(self._process_pending)
+
+    def _process_pending(self) -> bool:
+        """Start the next queued request, if nothing is running."""
+        if not self._pending or self.runner.is_busy():
+            return False
+
+        action, paths = self._pending.pop(0)
+        if action == "create":
+            folders = [p for p in paths if os.path.isdir(p)]
+            skipped = len(paths) - len(folders)
+            if skipped:
+                self.log.append(f"Ignored {_plural(skipped, 'item')} that are not folders.\n")
+            self.nb.set_current_page(0)
+            self.tab_create.reset()
+            if folders and self.tab_create.add_folders(folders):
+                self.tab_create._on_create()
+        elif action == "verify":
+            self.nb.set_current_page(1)
+            self.tab_verify.par2list.store.clear()
+            if self.tab_verify.add_targets(paths):
+                self.tab_verify._on_run()
+
+        # Nothing started (no files found, or the overwrite prompt was
+        # declined): move on to the next request rather than stalling.
+        if self._pending and not self.runner.is_busy():
+            GLib.idle_add(self._process_pending)
+        return False
 
     def _on_preferences(self, *_: Any) -> None:
         dialog = PreferencesDialog(self)
@@ -2112,6 +2606,9 @@ class MainWindow(Gtk.Window):
             # Reset overwrite flag after any create batch finishes.
             self.tab_create._overwrite_confirmed = False
 
+            if self._pending:
+                GLib.idle_add(self._process_pending)
+
         return False
 
     def _on_done_msg(self, msg: str) -> bool:
@@ -2163,7 +2660,9 @@ class MainWindow(Gtk.Window):
     def _on_close(self, *_: Any) -> bool:
         if self.runner.is_running():
             self.runner.cancel()
-        Gtk.main_quit()
+        # Under Gtk.Application the app ends when its last window closes.
+        if self.get_application() is None:
+            Gtk.main_quit()
         return False
 
     def set_busy(self, busy: bool) -> None:
@@ -2198,10 +2697,103 @@ class MainWindow(Gtk.Window):
 # Application entry point
 # -----------------------------------------------------------------------------
 
+USAGE = f"""Usage: par2guard.py [--create FOLDER...] [--verify PATH...]
+
+  (no options)        Open {APP_TITLE}.
+  --create FOLDER...  Create a parity set for each folder (subfolders included
+                      if that preference is on), then verify it if that
+                      preference is on.
+  --verify PATH...    Verify .par2 files, or every PAR2 set found in folders.
+  --version           Show the version.
+  -h, --help          Show this help.
+
+If {APP_TITLE} is already open, the request is passed to the running window.
+"""
+
+
+class CliError(Exception):
+    pass
+
+
+def parse_cli_args(args: List[str], cwd: str) -> Tuple[Optional[str], List[str]]:
+    """
+    Parse the command line into (action, absolute paths).
+
+    action is "create", "verify" or None. Raises CliError for bad input.
+    """
+    if not args:
+        return None, []
+
+    flag, rest = args[0], args[1:]
+    actions = {"--create": "create", "--verify": "verify"}
+    if flag not in actions:
+        raise CliError(f"Unknown option: {flag}")
+    if not rest:
+        raise CliError(f"{flag} needs at least one path")
+
+    paths = []
+    for a in rest:
+        if a in actions:
+            raise CliError("Use either --create or --verify, not both")
+        path = a if os.path.isabs(a) else os.path.join(cwd, a)
+        paths.append(os.path.normpath(path))
+    return actions[flag], paths
+
+
+class Par2GuardApp(Gtk.Application):
+    """Single-instance application: later launches reuse the open window."""
+
+    def __init__(self, flags: Gio.ApplicationFlags) -> None:
+        super().__init__(application_id=APP_ID, flags=flags)
+        self.window: Optional[MainWindow] = None
+
+    def _ensure_window(self) -> MainWindow:
+        if self.window is None:
+            self.window = MainWindow(self)
+            self.window.show_all()
+        return self.window
+
+    def do_activate(self) -> None:
+        self._ensure_window().present()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        cwd = command_line.get_cwd() or os.getcwd()
+        try:
+            action, paths = parse_cli_args(command_line.get_arguments()[1:], cwd)
+        except CliError:
+            # Already reported by main() in the launching process.
+            return 2
+
+        win = self._ensure_window()
+        win.present()
+        if action:
+            win.queue_request(action, paths)
+        return 0
+
+
 def main() -> None:
-    win = MainWindow()
-    win.show_all()
-    Gtk.main()
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(USAGE)
+        return
+    if args[:1] == ["--version"]:
+        print(f"{APP_TITLE} {APP_VERSION}")
+        return
+    try:
+        parse_cli_args(args, os.getcwd())
+    except CliError as e:
+        print(f"{APP_TITLE}: {e}\n\n{USAGE}", file=sys.stderr)
+        sys.exit(2)
+
+    flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+    app = Par2GuardApp(flags)
+    try:
+        app.register(None)
+    except GLib.Error:
+        # No session bus (unusual on a desktop): run without single-instance.
+        app = Par2GuardApp(flags | Gio.ApplicationFlags.NON_UNIQUE)
+
+    sys.exit(app.run(sys.argv))
 
 
 if __name__ == "__main__":

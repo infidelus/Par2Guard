@@ -26,7 +26,9 @@ Par2Guard provides:
 - Names the exact files that are missing, damaged, or restored — not just the folder
 - Progress bar showing par2's real progress and current phase
 - Send repairable items straight from Verify to Repair, optionally starting at once
-- Optional cleanup of the `.1` backup files par2 leaves behind after a repair
+- Optional removal of the corrupt original par2 leaves behind after a repair, to the rubbish bin by default
+- Right-click a folder in Nemo to create or verify parity sets
+- Optional verify of each set straight after it is created
 - GTK 3 desktop GUI with intuitive controls
 - Preferences dialog for persistent settings
 
@@ -79,18 +81,26 @@ Example:
 default_path=/home/youruser/Music
 redundancy_percent=10
 verbose_logging=0
+recursive_add=1
+verify_after_create=0
 auto_repair_after_send=0
 remove_backups_after_repair=0
+backup_disposal=trash
 ```
 
 - `default_path` – Starting folder used when file chooser dialogs open
 - `redundancy_percent` – Default redundancy percentage for PAR2 creation
 - `verbose_logging` – 0 for clean output, 1 to show full PAR2 progress
+- `recursive_add` – 1 to include subfolders when adding a folder, giving one
+  PAR2 set per folder (needed when adding a root folder such as `Music`)
+- `verify_after_create` – 1 to verify each new set straight after creating it
 - `auto_repair_after_send` – 1 to begin repairing as soon as items are sent
   from the Verify tab to the Repair tab
-- `remove_backups_after_repair` – 1 to delete the `<name>.1` backup files par2
-  leaves behind after repairing a damaged file. Only backups created by the
-  repair just performed are removed; your `.par2` files are never touched.
+- `remove_backups_after_repair` – 1 to remove the corrupt original par2 leaves
+  behind after repairing a damaged file (it renames it to `<name>.1`). Only
+  files from the repair just performed are touched; your `.par2` files never are.
+- `backup_disposal` – `trash` (default) sends that corrupt original to the
+  rubbish bin so it can be restored; `delete` removes it permanently
 
 Block size and redundancy mode are set on the Create tab and remembered
 automatically. The app also remembers the last opened folder during the
@@ -107,7 +117,9 @@ current session.
 3. Choose redundancy or recovery block settings
 4. Click Create PAR2
 
-If multiple folders are selected, each will get its own PAR2 set.
+Each folder gets its own PAR2 set, named after the folder (or `Album - Disc 1`
+for disc subfolders). The archive base name box shows the name that will be
+used; type into it only to override the name for a single folder.
 
 ---
 
@@ -128,6 +140,27 @@ At the end, a summary is displayed for items requiring repair.
 3. Click Repair
 
 Only the main .par2 file is required — associated .vol*.par2 files are included automatically.
+
+---
+
+## Right-click menu (Nemo)
+
+In **Preferences…**, click **Add to right-click menu**. Nemo then offers:
+
+- **Create PAR2 parity set** on folders
+- **Verify PAR2 sets** on folders and `.par2` files
+
+Both open Par2Guard and start straight away. If Par2Guard is already open, the
+request goes to the open window and runs after any current job finishes.
+The menu entries point at the script's current location, so add them again
+if you move the application folder.
+
+The same actions are available from a terminal:
+
+```bash
+./par2guard.py --create ~/Music/Rumours
+./par2guard.py --verify ~/Music
+```
 
 ---
 
